@@ -1,6 +1,21 @@
 // mswazi1/js/payments.js — M-Pesa & Cash on Delivery (COD) payment helpers & status updates
 import { supabase } from "./supabase.js";
 
+const PAYMENT_TIMEOUT_MS = 7000;
+
+function withTimeout(promiseLike, timeoutMs = PAYMENT_TIMEOUT_MS) {
+  let timerId = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      reject(new Error("Payment status update timed out."));
+    }, timeoutMs);
+  });
+
+  return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+    if (timerId !== null) clearTimeout(timerId);
+  });
+}
+
 export function normalizeKenyanPhone(rawPhone) {
   const digits = String(rawPhone || "").replace(/\D/g, "");
   if (digits.startsWith("254") && digits.length === 12) return digits;
@@ -36,10 +51,12 @@ export async function recordPaymentStatus(orderId, paymentStatus) {
     throw new Error("Invalid payment status.");
   }
 
-  const { error } = await supabase
-    .from("orders")
-    .update({ payment_status: paymentStatus })
-    .eq("id", orderId);
+  const { error } = await withTimeout(
+    supabase
+      .from("orders")
+      .update({ payment_status: paymentStatus })
+      .eq("id", orderId)
+  );
 
   if (error) {
     throw new Error(error.message || "Could not update payment status.");

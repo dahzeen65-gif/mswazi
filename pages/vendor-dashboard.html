@@ -178,13 +178,13 @@
             <h2 style="font-size:1.05rem; font-weight:800; color:var(--navy-900);">Stall Catalogue &amp; Arrangement</h2>
             <span style="font-size:0.74rem; color:var(--muted);">Use ↑ ↓ to arrange display order</span>
           </div>
-          <div id="vendorProductsList"></div>
+          <div id="vendorProductsList"><p style="font-size:0.83rem; color:var(--muted);">Loading stall items...</p></div>
         </section>
 
         <!-- Incoming Sub-Orders & Direct Payments -->
         <section class="card dash-panel">
           <h2 style="font-size:1.05rem; font-weight:800; color:var(--navy-900); margin-bottom:0.5rem;">Incoming Sub-Orders &amp; Direct Payments</h2>
-          <div id="vendorSubOrdersList"></div>
+          <div id="vendorSubOrdersList"><p style="font-size:0.83rem; color:var(--muted);">Loading sub-orders...</p></div>
         </section>
       </div>
     </div>
@@ -201,6 +201,20 @@
     const MEDIA_BUCKET = "stall-media";
     const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
     const MAX_VIDEO_BYTES = 20 * 1024 * 1024;
+    const VENDOR_DASH_TIMEOUT_MS = 7000;
+
+    function withTimeout(promiseLike, timeoutMs = VENDOR_DASH_TIMEOUT_MS) {
+      let timerId = null;
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          reject(new Error("Vendor dashboard request timed out."));
+        }, timeoutMs);
+      });
+
+      return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+        if (timerId !== null) clearTimeout(timerId);
+      });
+    }
 
     document.getElementById("currencyMount").innerHTML = buildCurrencySelectorHtml("vendorCurrencySelect");
     document.getElementById("vendorCurrencySelect").addEventListener("change", (e) => {
@@ -209,17 +223,12 @@
       refreshVendorData();
     });
 
-    const { user } = await getCurrentUserContext();
+    let user = null;
     let myVendor = null;
     let currentProducts = [];
-    let draftMedia = []; // [{ url, type: 'image' | 'video' }]
+    let draftMedia = [];
     let liveLocationActive = false;
     let watchId = null;
-
-    if (user) {
-      const { data } = await supabase.from("vendors").select("*").eq("owner_id", user.id).maybeSingle();
-      myVendor = data;
-    }
 
     async function uploadMediaToBucket(file, prefix) {
       if (!user) throw new Error("Sign in first to upload media.");
@@ -240,9 +249,12 @@
       const fileName = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
       const storagePath = `${user.id}/${fileName}`;
 
-      const { error: uploadError } = await supabase.storage
-        .from(MEDIA_BUCKET)
-        .upload(storagePath, file, { contentType: file.type, upsert: false });
+      const { error: uploadError } = await withTimeout(
+        supabase.storage
+          .from(MEDIA_BUCKET)
+          .upload(storagePath, file, { contentType: file.type, upsert: false }),
+        12000
+      );
 
       if (uploadError) throw uploadError;
 
@@ -275,10 +287,12 @@
       try {
         showToast("Uploading stall cover media...");
         const uploaded = await uploadMediaToBucket(file, "stall-cover");
-        const { error } = await supabase
-          .from("vendors")
-          .update({ stall_media_url: uploaded.url, stall_media_type: uploaded.type })
-          .eq("id", myVendor.id);
+        const { error } = await withTimeout(
+          supabase
+            .from("vendors")
+            .update({ stall_media_url: uploaded.url, stall_media_type: uploaded.type })
+            .eq("id", myVendor.id)
+        );
 
         if (error) throw error;
         myVendor.stall_media_url = uploaded.url;
@@ -286,7 +300,7 @@
         renderStallMediaPreview();
         showToast("Stall cover media updated");
       } catch (err) {
-        showToast(err.message);
+        showToast(err?.message || "Could not upload cover media");
       } finally {
         e.target.value = "";
       }
@@ -335,7 +349,7 @@
         renderDraftMediaStrip();
         showToast("Media ready — click Publish / Update Item to save");
       } catch (err) {
-        showToast(err.message);
+        showToast(err?.message || "Could not upload media");
       } finally {
         e.target.value = "";
       }
@@ -380,13 +394,18 @@
       const currentItem = currentProducts[index];
       const swapItem = currentProducts[targetIndex];
 
-      await Promise.all([
-        supabase.from("products").update({ sort_order: targetIndex }).eq("id", currentItem.id),
-        supabase.from("products").update({ sort_order: index }).eq("id", swapItem.id)
-      ]);
-
-      showToast("Stall arrangement updated");
-      await refreshVendorData();
+      try {
+        const [resA, resB] = await Promise.all([
+          withTimeout(supabase.from("products").update({ sort_order: targetIndex }).eq("id", currentItem.id)),
+          withTimeout(supabase.from("products").update({ sort_order: index }).eq("id", swapItem.id))
+        ]);
+        if (resA.error) throw resA.error;
+        if (resB.error) throw resB.error;
+        showToast("Stall arrangement updated");
+        await refreshVendorData();
+      } catch (err) {
+        showToast(err?.message || "Could not reorder products");
+      }
     };
 
     function updatePlanSummary() {
@@ -398,18 +417,19 @@
         `Status: ${status} · Tier: ${tier} (${cycle}). First ${launchMonths} months free after launch; then Standard is ${formatKES(standardWeeklyKes)}/wk or ${formatKES(standardMonthlyKes)}/mo, and Spotlight is ${formatKES(spotlightWeeklyKes)}/wk or ${formatKES(spotlightMonthlyKes)}/mo.`;
     }
 
-    updatePlanSummary();
-
-    if (myVendor) {
-      document.getElementById("planTierSelect").value = myVendor.plan_tier || "STANDARD";
-      document.getElementById("billingCycleSelect").value = myVendor.billing_cycle || "MONTHLY";
-      document.getElementById("stallHeading").textContent = myVendor.business_name;
-      document.getElementById("stallSub").textContent = `Area: ${myVendor.area_slug} · Category: ${myVendor.category}`;
-      const badge = document.getElementById("approvalBadge");
-      badge.textContent = myVendor.approval_status;
-      badge.classList.toggle("badge-active", myVendor.approval_status === "APPROVED");
+    function applyVendorHeaderState() {
+      updatePlanSummary();
+      if (myVendor) {
+        document.getElementById("planTierSelect").value = myVendor.plan_tier || "STANDARD";
+        document.getElementById("billingCycleSelect").value = myVendor.billing_cycle || "MONTHLY";
+        document.getElementById("stallHeading").textContent = myVendor.business_name;
+        document.getElementById("stallSub").textContent = `Area: ${myVendor.area_slug} · Category: ${myVendor.category}`;
+        const badge = document.getElementById("approvalBadge");
+        badge.textContent = myVendor.approval_status;
+        badge.classList.toggle("badge-active", myVendor.approval_status === "APPROVED");
+      }
+      renderStallMediaPreview();
     }
-    renderStallMediaPreview();
 
     document.getElementById("planForm").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -432,11 +452,22 @@
         updatePlanSummary();
         showToast("Stall plan updated");
       } catch (err) {
-        showToast(err.message);
+        showToast(err?.message || "Could not update stall plan");
       }
     });
 
     const liveBtn = document.getElementById("liveLocationBtn");
+
+    function stopLocationSharing() {
+      liveLocationActive = false;
+      if (watchId !== null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(watchId);
+      }
+      watchId = null;
+      liveBtn.textContent = "Share Live Location: Off";
+      liveBtn.classList.replace("btn-amber", "btn-outline");
+    }
+
     liveBtn.addEventListener("click", () => {
       if (!myVendor) {
         showToast("Register or sign in to a stall first.");
@@ -455,26 +486,27 @@
 
         watchId = navigator.geolocation.watchPosition(
           async (pos) => {
-            await supabase
-              .from("vendors")
-              .update({
-                live_lat: pos.coords.latitude,
-                live_lng: pos.coords.longitude,
-                location_updated_at: new Date().toISOString()
-              })
-              .eq("id", myVendor.id);
+            try {
+              await withTimeout(
+                supabase
+                  .from("vendors")
+                  .update({
+                    live_lat: pos.coords.latitude,
+                    live_lng: pos.coords.longitude,
+                    location_updated_at: new Date().toISOString()
+                  })
+                  .eq("id", myVendor.id),
+                6000
+              );
+            } catch (err) {
+              console.warn("Live location update warning:", err?.message || err);
+            }
           },
-          (err) => showToast(err.message || "Location error"),
+          (err) => showToast(err?.message || "Location error"),
           { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
         );
       } else {
-        liveLocationActive = false;
-        if (watchId !== null) {
-          navigator.geolocation.clearWatch(watchId);
-          watchId = null;
-        }
-        liveBtn.textContent = "Share Live Location: Off";
-        liveBtn.classList.replace("btn-amber", "btn-outline");
+        stopLocationSharing();
         showToast("Live stall location sharing paused");
       }
     });
@@ -485,15 +517,29 @@
     });
 
     window.toggleStock = async (prodId, currentAvail) => {
-      await supabase.from("products").update({ is_available: !currentAvail }).eq("id", prodId);
-      showToast("Item availability updated");
-      await refreshVendorData();
+      try {
+        const { error } = await withTimeout(
+          supabase.from("products").update({ is_available: !currentAvail }).eq("id", prodId)
+        );
+        if (error) throw error;
+        showToast("Item availability updated");
+        await refreshVendorData();
+      } catch (err) {
+        showToast(err?.message || "Could not update item availability");
+      }
     };
 
     window.setSubOrderStatus = async (subOrderId, nextStatus) => {
-      await supabase.from("vendor_orders").update({ status: nextStatus }).eq("id", subOrderId);
-      showToast(`Sub-order marked ${nextStatus}`);
-      await refreshVendorData();
+      try {
+        const { error } = await withTimeout(
+          supabase.from("vendor_orders").update({ status: nextStatus }).eq("id", subOrderId)
+        );
+        if (error) throw error;
+        showToast(`Sub-order marked ${nextStatus}`);
+        await refreshVendorData();
+      } catch (err) {
+        showToast(err?.message || "Could not update sub-order status");
+      }
     };
 
     window.confirmSubOrderPayment = async (subOrderId) => {
@@ -502,7 +548,7 @@
         showToast("Direct payment marked PAID_CONFIRMED");
         await refreshVendorData();
       } catch (err) {
-        showToast(err.message);
+        showToast(err?.message || "Could not confirm payment");
       }
     };
 
@@ -524,24 +570,33 @@
         media: draftMedia
       };
 
-      if (editingId) {
-        const { error } = await supabase.from("products").update(payload).eq("id", editingId);
-        if (error) showToast(error.message);
-        else {
+      const btn = document.getElementById("publishProductBtn");
+      btn.disabled = true;
+
+      try {
+        if (editingId) {
+          const { error } = await withTimeout(
+            supabase.from("products").update(payload).eq("id", editingId)
+          );
+          if (error) throw error;
           resetProductForm();
           showToast("Product updated");
           await refreshVendorData();
-        }
-      } else {
-        payload.is_available = true;
-        payload.sort_order = currentProducts.length;
-        const { error } = await supabase.from("products").insert(payload);
-        if (error) showToast(error.message);
-        else {
+        } else {
+          payload.is_available = true;
+          payload.sort_order = currentProducts.length;
+          const { error } = await withTimeout(
+            supabase.from("products").insert(payload)
+          );
+          if (error) throw error;
           resetProductForm();
           showToast("Product added to stall");
           await refreshVendorData();
         }
+      } catch (err) {
+        showToast(err?.message || "Could not save item");
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -555,96 +610,129 @@
         return;
       }
 
-      const { data: prods } = await supabase
-        .from("products")
-        .select("*")
-        .eq("vendor_id", myVendor.id)
-        .order("sort_order", { ascending: true })
-        .order("created_at", { ascending: false });
+      try {
+        const [prodRes, ordRes] = await Promise.all([
+          withTimeout(
+            supabase
+              .from("products")
+              .select("*")
+              .eq("vendor_id", myVendor.id)
+              .order("sort_order", { ascending: true })
+              .order("created_at", { ascending: false })
+          ),
+          withTimeout(
+            supabase
+              .from("vendor_orders")
+              .select("*")
+              .eq("vendor_id", myVendor.id)
+              .order("created_at", { ascending: false })
+          )
+        ]);
 
-      currentProducts = Array.isArray(prods) ? prods : [];
+        currentProducts = !prodRes.error && Array.isArray(prodRes.data) ? prodRes.data : [];
+        const subOrders = !ordRes.error && Array.isArray(ordRes.data) ? ordRes.data : [];
 
-      prodEl.innerHTML = currentProducts.length
-        ? currentProducts
-            .map((p, idx) => {
-              const mediaList = Array.isArray(p.media) ? p.media : [];
-              const firstMedia = mediaList[0];
-              const thumbHtml = firstMedia
-                ? firstMedia.type === "video"
-                  ? `<video src="${firstMedia.url}" muted playsinline></video>`
-                  : `<img src="${firstMedia.url}" alt="${p.name}" />`
-                : `No media`;
-              const photoCount = mediaList.filter((m) => m.type === "image").length;
-              const videoCount = mediaList.filter((m) => m.type === "video").length;
+        prodEl.innerHTML = currentProducts.length
+          ? currentProducts
+              .map((p, idx) => {
+                const mediaList = Array.isArray(p.media) ? p.media : [];
+                const firstMedia = mediaList[0];
+                const thumbHtml = firstMedia
+                  ? firstMedia.type === "video"
+                    ? `<video src="${firstMedia.url}" muted playsinline></video>`
+                    : `<img src="${firstMedia.url}" alt="${p.name}" />`
+                  : `No media`;
+                const photoCount = mediaList.filter((m) => m.type === "image").length;
+                const videoCount = mediaList.filter((m) => m.type === "video").length;
 
-              return `
-                <div class="dash-row">
-                  <div class="prod-row-left">
-                    <div class="prod-mini-thumb">${thumbHtml}</div>
+                return `
+                  <div class="dash-row">
+                    <div class="prod-row-left">
+                      <div class="prod-mini-thumb">${thumbHtml}</div>
+                      <div>
+                        <strong style="font-size:0.88rem; color:var(--navy-900);">#${idx + 1} · ${p.name}</strong>
+                        <div style="font-size:0.76rem; color:var(--muted);">${formatKES(p.price_kes)} / ${p.unit_label} · Stock: ${p.stock_qty}</div>
+                        <div style="font-size:0.72rem; color:var(--navy-800);">${photoCount} photo(s) · ${videoCount} video(s)</div>
+                      </div>
+                    </div>
+                    <div class="prod-controls">
+                      <button type="button" class="btn btn-outline btn-xs" onclick="moveProductOrder(${idx}, -1)" ${idx === 0 ? "disabled" : ""} title="Move Up">↑</button>
+                      <button type="button" class="btn btn-outline btn-xs" onclick="moveProductOrder(${idx}, 1)" ${idx === currentProducts.length - 1 ? "disabled" : ""} title="Move Down">↓</button>
+                      <button type="button" class="btn btn-outline btn-xs" onclick="editProduct('${p.id}')">Edit</button>
+                      <button type="button" class="btn btn-outline btn-xs" onclick="toggleStock('${p.id}', ${Boolean(p.is_available)})">${p.is_available ? "Available" : "Hidden"}</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join("")
+          : `<p style="font-size:0.83rem; color:var(--muted);">No items published yet.</p>`;
+
+        ordEl.innerHTML = subOrders.length
+          ? subOrders
+              .map((vo) => {
+                const payStatus = vo.payment_status || "UNPAID";
+                const isConfirmed = payStatus === "PAID_CONFIRMED";
+                const refBadge = vo.payment_reference
+                  ? `<span class="pay-code-pill">Ref: ${vo.payment_reference}</span>`
+                  : `<span style="font-size:0.74rem; color:var(--muted);">No code logged yet</span>`;
+
+                return `
+                  <div class="dash-row">
                     <div>
-                      <strong style="font-size:0.88rem; color:var(--navy-900);">#${idx + 1} · ${p.name}</strong>
-                      <div style="font-size:0.76rem; color:var(--muted);">${formatKES(p.price_kes)} / ${p.unit_label} · Stock: ${p.stock_qty}</div>
-                      <div style="font-size:0.72rem; color:var(--navy-800);">${photoCount} photo(s) · ${videoCount} video(s)</div>
+                      <strong style="font-size:0.88rem; color:var(--navy-900);">Sub-Order #${String(vo.id).slice(0, 8)}</strong>
+                      <div style="font-size:0.76rem; color:var(--muted);">Subtotal: ${formatKES(vo.subtotal_kes)} · Fulfillment: ${vo.status}</div>
+                      <div style="font-size:0.76rem; color:var(--navy-800); margin-top:0.2rem;">
+                        Payment: <strong>${payStatus}</strong> ${refBadge}
+                      </div>
+                    </div>
+                    <div class="suborder-controls">
+                      ${
+                        isConfirmed
+                          ? `<span class="badge badge-active">PAID_CONFIRMED</span>`
+                          : `<button class="btn btn-amber" style="padding:0.35rem 0.7rem; font-size:0.76rem;" onclick="confirmSubOrderPayment('${vo.id}')">Mark PAID_CONFIRMED</button>`
+                      }
+                      <select class="field" style="width:auto;" onchange="setSubOrderStatus('${vo.id}', this.value)">
+                        <option value="CONFIRMED" ${vo.status === "CONFIRMED" ? "selected" : ""}>CONFIRMED</option>
+                        <option value="PREPARING" ${vo.status === "PREPARING" ? "selected" : ""}>PREPARING</option>
+                        <option value="READY_FOR_PICKUP" ${vo.status === "READY_FOR_PICKUP" ? "selected" : ""}>READY_FOR_PICKUP</option>
+                        <option value="IN_TRANSIT" ${vo.status === "IN_TRANSIT" ? "selected" : ""}>IN_TRANSIT</option>
+                        <option value="DELIVERED" ${vo.status === "DELIVERED" ? "selected" : ""}>DELIVERED</option>
+                      </select>
                     </div>
                   </div>
-                  <div class="prod-controls">
-                    <button type="button" class="btn btn-outline btn-xs" onclick="moveProductOrder(${idx}, -1)" ${idx === 0 ? "disabled" : ""} title="Move Up">↑</button>
-                    <button type="button" class="btn btn-outline btn-xs" onclick="moveProductOrder(${idx}, 1)" ${idx === currentProducts.length - 1 ? "disabled" : ""} title="Move Down">↓</button>
-                    <button type="button" class="btn btn-outline btn-xs" onclick="editProduct('${p.id}')">Edit</button>
-                    <button type="button" class="btn btn-outline btn-xs" onclick="toggleStock('${p.id}', ${Boolean(p.is_available)})">${p.is_available ? "Available" : "Hidden"}</button>
-                  </div>
-                </div>
-              `;
-            })
-            .join("")
-        : `<p style="font-size:0.83rem; color:var(--muted);">No items published yet.</p>`;
-
-      const { data: subOrders } = await supabase
-        .from("vendor_orders")
-        .select("*")
-        .eq("vendor_id", myVendor.id)
-        .order("created_at", { ascending: false });
-
-      ordEl.innerHTML = subOrders && subOrders.length
-        ? subOrders
-            .map((vo) => {
-              const payStatus = vo.payment_status || "UNPAID";
-              const isConfirmed = payStatus === "PAID_CONFIRMED";
-              const refBadge = vo.payment_reference
-                ? `<span class="pay-code-pill">Ref: ${vo.payment_reference}</span>`
-                : `<span style="font-size:0.74rem; color:var(--muted);">No code logged yet</span>`;
-
-              return `
-                <div class="dash-row">
-                  <div>
-                    <strong style="font-size:0.88rem; color:var(--navy-900);">Sub-Order #${String(vo.id).slice(0, 8)}</strong>
-                    <div style="font-size:0.76rem; color:var(--muted);">Subtotal: ${formatKES(vo.subtotal_kes)} · Fulfillment: ${vo.status}</div>
-                    <div style="font-size:0.76rem; color:var(--navy-800); margin-top:0.2rem;">
-                      Payment: <strong>${payStatus}</strong> ${refBadge}
-                    </div>
-                  </div>
-                  <div class="suborder-controls">
-                    ${
-                      isConfirmed
-                        ? `<span class="badge badge-active">PAID_CONFIRMED</span>`
-                        : `<button class="btn btn-amber" style="padding:0.35rem 0.7rem; font-size:0.76rem;" onclick="confirmSubOrderPayment('${vo.id}')">Mark PAID_CONFIRMED</button>`
-                    }
-                    <select class="field" style="width:auto;" onchange="setSubOrderStatus('${vo.id}', this.value)">
-                      <option value="CONFIRMED" ${vo.status === "CONFIRMED" ? "selected" : ""}>CONFIRMED</option>
-                      <option value="PREPARING" ${vo.status === "PREPARING" ? "selected" : ""}>PREPARING</option>
-                      <option value="READY_FOR_PICKUP" ${vo.status === "READY_FOR_PICKUP" ? "selected" : ""}>READY_FOR_PICKUP</option>
-                      <option value="IN_TRANSIT" ${vo.status === "IN_TRANSIT" ? "selected" : ""}>IN_TRANSIT</option>
-                      <option value="DELIVERED" ${vo.status === "DELIVERED" ? "selected" : ""}>DELIVERED</option>
-                    </select>
-                  </div>
-                </div>
-              `;
-            })
-            .join("")
-        : `<p style="font-size:0.83rem; color:var(--muted);">No sub-orders yet.</p>`;
+                `;
+              })
+              .join("")
+          : `<p style="font-size:0.83rem; color:var(--muted);">No sub-orders yet.</p>`;
+      } catch (err) {
+        console.warn("refreshVendorData fallback:", err?.message || err);
+        prodEl.innerHTML = `<p style="font-size:0.83rem; color:var(--muted);">Could not load stall items right now. Please refresh.</p>`;
+        ordEl.innerHTML = `<p style="font-size:0.83rem; color:var(--muted);">Could not load sub-orders right now. Please refresh.</p>`;
+      }
     }
 
-    refreshVendorData();
+    async function initVendorDashboard() {
+      try {
+        const ctx = await withTimeout(getCurrentUserContext(), 6000);
+        user = ctx?.user || null;
+        if (user) {
+          const { data } = await withTimeout(
+            supabase.from("vendors").select("*").eq("owner_id", user.id).maybeSingle(),
+            6000
+          );
+          myVendor = data || null;
+        }
+      } catch (err) {
+        console.warn("initVendorDashboard warning:", err?.message || err);
+      }
+
+      applyVendorHeaderState();
+      await refreshVendorData();
+    }
+
+    window.addEventListener("beforeunload", stopLocationSharing);
+
+    initVendorDashboard();
   </script>
 </body>
 </html>

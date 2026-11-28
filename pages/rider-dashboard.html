@@ -78,13 +78,13 @@
 
         <div style="margin-top:1.1rem; border-top:1px solid var(--border); padding-top:0.75rem;">
           <strong style="font-size:0.88rem; color:var(--navy-900);">Trusted Riders</strong>
-          <div id="ridersList" style="margin-top:0.35rem;"></div>
+          <div id="ridersList" style="margin-top:0.35rem;"><p style="font-size:0.8rem; color:var(--muted);">Loading riders...</p></div>
         </div>
       </section>
 
       <section class="card" style="padding:1.1rem;">
         <h2 style="font-size:1.05rem; font-weight:800; color:var(--navy-900); margin-bottom:0.6rem;">Active Delivery Legs</h2>
-        <div id="deliveriesList"></div>
+        <div id="deliveriesList"><p style="font-size:0.83rem; color:var(--muted);">Loading delivery legs...</p></div>
       </section>
     </div>
   </main>
@@ -97,35 +97,68 @@
     import { createMswaziMap } from "../js/map.js";
     import { showToast } from "../js/app.js";
 
+    const DISPATCH_TIMEOUT_MS = 7000;
     let ridersCache = [];
     let deliveriesCache = [];
     let activeBroadcastRiderId = null;
     let watchId = null;
+    let liveMap = null;
+    let unsubscribeMap = null;
 
-    const liveMap = await createMswaziMap("riderMap");
-    const areas = await fetchServiceAreas();
-    const stalls = await fetchApprovedStalls();
-    liveMap.renderAreas(areas, "miritini");
-    liveMap.renderStalls(stalls);
-    await liveMap.loadInitialRiderPings();
-    liveMap.subscribeRealtime({
-      onRiderPing: (ping) => {
-        liveMap.upsertRiderPing(ping);
-        document.getElementById("lastPingText").textContent =
-          `Live ping: ${Number(ping.lat).toFixed(5)}, ${Number(ping.lng).toFixed(5)}`;
+    function withTimeout(promiseLike, timeoutMs = DISPATCH_TIMEOUT_MS) {
+      let timerId = null;
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          reject(new Error("Dispatch request timed out."));
+        }, timeoutMs);
+      });
+
+      return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+        if (timerId !== null) clearTimeout(timerId);
+      });
+    }
+
+    async function initMapSafely() {
+      try {
+        liveMap = await withTimeout(createMswaziMap("riderMap"), 9000);
+        const areas = await fetchServiceAreas().catch(() => []);
+        const areaSlugs = Array.isArray(areas) ? areas.map((a) => a.slug).filter(Boolean) : [];
+        const stalls = areaSlugs.length
+          ? await fetchApprovedStalls({ areaSlugs }).catch(() => [])
+          : [];
+
+        liveMap.renderAreas(areas, "miritini");
+        liveMap.renderStalls(stalls);
+        await liveMap.loadInitialRiderPings().catch(() => {});
+        unsubscribeMap = liveMap.subscribeRealtime({
+          onRiderPing: (ping) => {
+            liveMap.upsertRiderPing(ping);
+            document.getElementById("lastPingText").textContent =
+              `Live ping: ${Number(ping.lat).toFixed(5)}, ${Number(ping.lng).toFixed(5)}`;
+          }
+        });
+      } catch (err) {
+        console.warn("Dispatch map fallback:", err?.message || err);
+        document.getElementById("lastPingText").textContent = "Map unavailable right now; dispatch list remains active.";
       }
-    });
+    }
 
     const gpsBtn = document.getElementById("liveGpsBtn");
     const gpsBadge = document.getElementById("gpsBadge");
 
+    function stopGpsBroadcast() {
+      if (watchId !== null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(watchId);
+      }
+      watchId = null;
+      gpsBtn.textContent = "Broadcast Live GPS: Off";
+      gpsBtn.classList.replace("btn-amber", "btn-outline");
+      gpsBadge.textContent = "GPS Idle";
+    }
+
     gpsBtn.addEventListener("click", () => {
       if (watchId !== null) {
-        navigator.geolocation.clearWatch(watchId);
-        watchId = null;
-        gpsBtn.textContent = "Broadcast Live GPS: Off";
-        gpsBtn.classList.replace("btn-amber", "btn-outline");
-        gpsBadge.textContent = "GPS Idle";
+        stopGpsBroadcast();
         showToast("Stopped broadcasting live rider GPS");
         return;
       }
@@ -155,46 +188,59 @@
             heading: pos.coords.heading,
             updated_at: new Date().toISOString()
           };
-          liveMap.upsertRiderPing(pingRow);
+          if (liveMap) liveMap.upsertRiderPing(pingRow);
           document.getElementById("lastPingText").textContent =
             `Live ping: ${pingRow.lat.toFixed(5)}, ${pingRow.lng.toFixed(5)}`;
 
-          await supabase
-            .from("rider_locations")
-            .upsert(pingRow, { onConflict: "trusted_rider_id" });
+          try {
+            await withTimeout(
+              supabase.from("rider_locations").upsert(pingRow, { onConflict: "trusted_rider_id" }),
+              6000
+            );
+          } catch (err) {
+            console.warn("Rider GPS upsert warning:", err?.message || err);
+          }
         },
-        (err) => showToast(err.message || "Unable to read GPS"),
+        (err) => showToast(err?.message || "Unable to read GPS"),
         { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
       );
     });
 
-    window.selectBroadcastRider = async (riderId) => {
+    window.selectBroadcastRider = (riderId) => {
       activeBroadcastRiderId = riderId;
       showToast("Selected rider for live GPS broadcast");
       renderRiders();
     };
 
     window.assignRiderToLeg = async (deliveryId, riderId) => {
-      const current = deliveriesCache.find((item) => item.id === deliveryId);
-      const nextStatus =
-        riderId && (!current?.status || current.status === "AWAITING_ASSIGNMENT")
-          ? "ASSIGNED"
-          : (current?.status || "AWAITING_ASSIGNMENT");
+      try {
+        const current = deliveriesCache.find((item) => item.id === deliveryId);
+        const nextStatus =
+          riderId && (!current?.status || current.status === "AWAITING_ASSIGNMENT")
+            ? "ASSIGNED"
+            : (current?.status || "AWAITING_ASSIGNMENT");
 
-      if (riderId) activeBroadcastRiderId = riderId;
-      await updateDeliveryLeg(deliveryId, { trustedRiderId: riderId || null, status: nextStatus });
-      showToast(riderId ? "Rider assigned to delivery leg" : "Rider unassigned");
-      await refresh();
+        if (riderId) activeBroadcastRiderId = riderId;
+        await updateDeliveryLeg(deliveryId, { trustedRiderId: riderId || null, status: nextStatus });
+        showToast(riderId ? "Rider assigned to delivery leg" : "Rider unassigned");
+        await refresh();
+      } catch (err) {
+        showToast(err?.message || "Could not assign rider");
+      }
     };
 
     window.updateLegStatus = async (deliveryId, status) => {
-      const current = deliveriesCache.find((item) => item.id === deliveryId);
-      await updateDeliveryLeg(deliveryId, {
-        trustedRiderId: current?.trusted_rider_id || null,
-        status
-      });
-      showToast(`Delivery marked as ${status}`);
-      await refresh();
+      try {
+        const current = deliveriesCache.find((item) => item.id === deliveryId);
+        await updateDeliveryLeg(deliveryId, {
+          trustedRiderId: current?.trusted_rider_id || null,
+          status
+        });
+        showToast(`Delivery marked as ${status}`);
+        await refresh();
+      } catch (err) {
+        showToast(err?.message || "Could not update delivery status");
+      }
     };
 
     document.getElementById("inviteRiderForm").addEventListener("submit", async (e) => {
@@ -205,12 +251,12 @@
           vehicleType: document.getElementById("vehicleType").value,
           routeScope: document.getElementById("routeScope").value
         });
-        activeBroadcastRiderId = created.id;
+        if (created?.id) activeBroadcastRiderId = created.id;
         e.target.reset();
         showToast("Trusted rider added");
         await refresh();
       } catch (err) {
-        showToast(err.message);
+        showToast(err?.message || "Could not add rider");
       }
     });
 
@@ -270,15 +316,25 @@
     }
 
     async function refresh() {
-      ridersCache = await fetchTrustedRiders();
+      const [riders, deliveries] = await Promise.all([
+        fetchTrustedRiders().catch(() => []),
+        fetchDeliveriesWithSubOrders().catch(() => [])
+      ]);
+      ridersCache = Array.isArray(riders) ? riders : [];
       if (!activeBroadcastRiderId && ridersCache.length > 0) {
         activeBroadcastRiderId = ridersCache[0].id;
       }
-      deliveriesCache = await fetchDeliveriesWithSubOrders();
+      deliveriesCache = Array.isArray(deliveries) ? deliveries : [];
       renderRiders();
       renderDeliveries();
     }
 
+    window.addEventListener("beforeunload", () => {
+      stopGpsBroadcast();
+      if (typeof unsubscribeMap === "function") unsubscribeMap();
+    });
+
+    initMapSafely();
     refresh();
   </script>
 </body>

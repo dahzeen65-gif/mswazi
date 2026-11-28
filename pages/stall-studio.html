@@ -166,11 +166,25 @@
     const BUCKET = "stall-media";
     const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
     const MAX_VIDEO_BYTES = 20 * 1024 * 1024;
+    const STUDIO_TIMEOUT_MS = 7000;
 
     let currentUser = null;
     let currentVendor = null;
     let products = [];
-    let draftMedia = []; // [{ url, type: 'image' | 'video' }]
+    let draftMedia = [];
+
+    function withTimeout(promiseLike, timeoutMs = STUDIO_TIMEOUT_MS) {
+      let timerId = null;
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          reject(new Error("Studio request timed out."));
+        }, timeoutMs);
+      });
+
+      return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+        if (timerId !== null) clearTimeout(timerId);
+      });
+    }
 
     document.getElementById("currencyMount").innerHTML = buildCurrencySelectorHtml("studioCurrencySelect");
     document.getElementById("studioCurrencySelect").addEventListener("change", (e) => {
@@ -196,9 +210,10 @@
       const uniqueName = `${folderTag}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
       const path = `${currentUser.id}/${uniqueName}`;
 
-      const { error: upErr } = await supabase.storage
-        .from(BUCKET)
-        .upload(path, file, { contentType: file.type, upsert: false });
+      const { error: upErr } = await withTimeout(
+        supabase.storage.from(BUCKET).upload(path, file, { contentType: file.type, upsert: false }),
+        12000
+      );
 
       if (upErr) throw upErr;
 
@@ -242,16 +257,15 @@
       try {
         showToast("Uploading stall video...");
         const uploaded = await uploadMediaFile(file, "stall-intro");
-        const { error } = await supabase
-          .from("vendors")
-          .update({ intro_video_url: uploaded.url })
-          .eq("id", currentVendor.id);
+        const { error } = await withTimeout(
+          supabase.from("vendors").update({ intro_video_url: uploaded.url }).eq("id", currentVendor.id)
+        );
         if (error) throw error;
         currentVendor.intro_video_url = uploaded.url;
         renderStallVideo();
         showToast("Stall video updated!");
       } catch (err) {
-        showToast(err.message);
+        showToast(err?.message || "Failed to upload stall video");
       } finally {
         e.target.value = "";
       }
@@ -259,7 +273,7 @@
 
     document.getElementById("prodMediaFiles").addEventListener("change", async (e) => {
       const files = Array.from(e.target.files || []);
-      if (!files.length) return;
+      if (!files.length || !currentUser) return;
       try {
         for (const file of files) {
           showToast(`Uploading ${file.name}...`);
@@ -269,7 +283,7 @@
         renderDraftMedia();
         showToast("Media attached to product");
       } catch (err) {
-        showToast(err.message);
+        showToast(err?.message || "Failed to attach media");
       } finally {
         e.target.value = "";
       }
@@ -289,7 +303,10 @@
 
     document.getElementById("productForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      if (!currentVendor) return;
+      if (!currentVendor) {
+        showToast("Register or link a vendor stall first.");
+        return;
+      }
 
       const editingId = document.getElementById("editingProductId").value;
       const payload = {
@@ -306,19 +323,23 @@
 
       try {
         if (editingId) {
-          const { error } = await supabase.from("products").update(payload).eq("id", editingId);
+          const { error } = await withTimeout(
+            supabase.from("products").update(payload).eq("id", editingId)
+          );
           if (error) throw error;
           showToast("Product updated");
         } else {
           payload.sort_order = products.length;
-          const { error } = await supabase.from("products").insert(payload);
+          const { error } = await withTimeout(
+            supabase.from("products").insert(payload)
+          );
           if (error) throw error;
           showToast("Product added to your stall");
         }
         resetForm();
         await loadProducts();
       } catch (err) {
-        showToast(err.message);
+        showToast(err?.message || "Could not save product");
       } finally {
         btn.disabled = false;
       }
@@ -329,13 +350,18 @@
       const itemA = products[indexA];
       const itemB = products[indexB];
 
-      await Promise.all([
-        supabase.from("products").update({ sort_order: indexB }).eq("id", itemA.id),
-        supabase.from("products").update({ sort_order: indexA }).eq("id", itemB.id)
-      ]);
-
-      showToast("Product order updated");
-      await loadProducts();
+      try {
+        const [resA, resB] = await Promise.all([
+          withTimeout(supabase.from("products").update({ sort_order: indexB }).eq("id", itemA.id)),
+          withTimeout(supabase.from("products").update({ sort_order: indexA }).eq("id", itemB.id))
+        ]);
+        if (resA.error) throw resA.error;
+        if (resB.error) throw resB.error;
+        showToast("Product order updated");
+        await loadProducts();
+      } catch (err) {
+        showToast(err?.message || "Could not reorder products");
+      }
     }
 
     function startEditProduct(prod) {
@@ -405,58 +431,91 @@
       container.querySelectorAll("[data-del]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           if (!confirm("Delete this product from your stall?")) return;
-          const { error } = await supabase.from("products").delete().eq("id", btn.dataset.del);
-          if (error) return showToast(error.message);
-          showToast("Product removed");
-          await loadProducts();
+          try {
+            const { error } = await withTimeout(
+              supabase.from("products").delete().eq("id", btn.dataset.del)
+            );
+            if (error) throw error;
+            showToast("Product removed");
+            await loadProducts();
+          } catch (err) {
+            showToast(err?.message || "Could not delete product");
+          }
         });
       });
     }
 
     async function loadProducts() {
-      const { data, error } = await supabase
-        .from("products")
-        .select("*")
-        .eq("vendor_id", currentVendor.id)
-        .order("sort_order", { ascending: true })
-        .order("created_at", { ascending: false });
+      if (!currentVendor?.id) return;
+      const container = document.getElementById("productsArrangeList");
 
-      if (error) {
-        showToast(error.message);
-        return;
+      try {
+        const { data, error } = await withTimeout(
+          supabase
+            .from("products")
+            .select("*")
+            .eq("vendor_id", currentVendor.id)
+            .order("sort_order", { ascending: true })
+            .order("created_at", { ascending: false })
+        );
+
+        if (error) throw error;
+        products = Array.isArray(data) ? data : [];
+        renderProducts();
+      } catch (err) {
+        console.warn("loadProducts fallback:", err?.message || err);
+        container.innerHTML = `<p style="font-size:0.84rem; color:var(--muted);">Could not load stall products right now. Please refresh.</p>`;
       }
-      products = Array.isArray(data) ? data : [];
-      renderProducts();
+    }
+
+    async function findUserVendor(userId) {
+      const byOwner = await withTimeout(
+        supabase.from("vendors").select("*").eq("owner_id", userId).limit(1)
+      );
+      if (!byOwner.error && byOwner.data?.[0]) return byOwner.data[0];
+
+      const byUser = await withTimeout(
+        supabase.from("vendors").select("*").eq("user_id", userId).limit(1)
+      );
+      if (!byUser.error && byUser.data?.[0]) return byUser.data[0];
+
+      return null;
     }
 
     async function initStudio() {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) {
-        window.location.replace("./login.html");
-        return;
+      const badgeEl = document.getElementById("stallStatusBadge");
+      const listEl = document.getElementById("productsArrangeList");
+
+      try {
+        const { data: authData, error: authErr } = await withTimeout(supabase.auth.getUser(), 6000);
+        if (authErr) throw authErr;
+
+        const user = authData?.user || null;
+        if (!user) {
+          window.location.replace("./login.html");
+          return;
+        }
+        currentUser = user;
+
+        currentVendor = await findUserVendor(user.id);
+        if (!currentVendor) {
+          document.getElementById("stallHeading").textContent = "No Business Stall Linked Yet";
+          badgeEl.textContent = "VENDOR SETUP REQUIRED";
+          listEl.innerHTML =
+            `<p style="font-size:0.84rem; color:var(--muted);">Register or open your <a href="./vendor-register.html" style="color:var(--amber-600); font-weight:700;">vendor stall profile</a> first to add products and media.</p>`;
+          return;
+        }
+
+        document.getElementById("stallHeading").textContent = `${currentVendor.business_name} — Stall Studio`;
+        badgeEl.textContent = currentVendor.approval_status || "PENDING";
+        renderStallVideo();
+        await loadProducts();
+      } catch (err) {
+        console.warn("initStudio fallback:", err?.message || err);
+        badgeEl.textContent = "OFFLINE / RETRY";
+        listEl.innerHTML =
+          `<p style="font-size:0.84rem; color:var(--muted);">Studio could not load stall data right now. Please refresh.</p>`;
       }
-      currentUser = user;
-
-      // Match vendor owned by this user (adjust column if your vendors table uses owner_id or profile_id)
-      const { data: vendorRows } = await supabase
-        .from("vendors")
-        .select("*")
-        .eq("user_id", user.id)
-        .limit(1);
-
-      currentVendor = vendorRows?.[0] || null;
-      if (!currentVendor) {
-        document.getElementById("stallHeading").textContent = "No Business Stall Linked Yet";
-        document.getElementById("stallStatusBadge").textContent = "VENDOR SETUP REQUIRED";
-        document.getElementById("productsArrangeList").innerHTML =
-          `<p style="font-size:0.84rem; color:var(--muted);">Register or open your vendor stall profile first to add products and media.</p>`;
-        return;
-      }
-
-      document.getElementById("stallHeading").textContent = `${currentVendor.business_name} — Stall Studio`;
-      document.getElementById("stallStatusBadge").textContent = currentVendor.approval_status || "PENDING";
-      renderStallVideo();
-      await loadProducts();
     }
 
     initStudio();

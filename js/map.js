@@ -1,10 +1,30 @@
 // mswazi1/js/map.js — Interactive Leaflet map + Supabase Realtime live stall & rider tracking
 import { supabase } from "./supabase.js";
 
-const LEAFLET_CSS = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
-const LEAFLET_JS = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+const LEAFLET_CSS_URLS = [
+  "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css",
+  "https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"
+];
+const LEAFLET_JS_URLS = [
+  "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js",
+  "https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"
+];
+const MAP_TIMEOUT_MS = 8000;
 
 let leafletPromise = null;
+
+function withTimeout(promiseLike, timeoutMs = MAP_TIMEOUT_MS, label = "Map operation") {
+  let timerId = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      reject(new Error(`${label} timed out.`));
+    }, timeoutMs);
+  });
+
+  return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+    if (timerId !== null) clearTimeout(timerId);
+  });
+}
 
 function toFiniteNumber(val) {
   if (val === null || val === undefined || val === "") return null;
@@ -12,35 +32,64 @@ function toFiniteNumber(val) {
   return Number.isFinite(num) ? num : null;
 }
 
+function ensureLeafletCss() {
+  if (document.querySelector('link[data-mswazi-leaflet="true"]')) return;
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = LEAFLET_CSS_URLS[0];
+  link.setAttribute("data-mswazi-leaflet", "true");
+  link.onerror = () => {
+    if (link.href !== LEAFLET_CSS_URLS[1]) {
+      link.href = LEAFLET_CSS_URLS[1];
+    }
+  };
+  document.head.appendChild(link);
+}
+
+function loadScriptFromUrl(url, timeoutMs = MAP_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = url;
+    script.async = true;
+
+    const timer = setTimeout(() => {
+      script.remove();
+      reject(new Error(`Timed out loading ${url}`));
+    }, timeoutMs);
+
+    script.onload = () => {
+      clearTimeout(timer);
+      if (window.L) resolve(window.L);
+      else reject(new Error(`Leaflet global missing after ${url}`));
+    };
+
+    script.onerror = () => {
+      clearTimeout(timer);
+      script.remove();
+      reject(new Error(`Failed to load ${url}`));
+    };
+
+    document.head.appendChild(script);
+  });
+}
+
 function loadLeaflet() {
   if (window.L) return Promise.resolve(window.L);
   if (leafletPromise) return leafletPromise;
 
-  leafletPromise = new Promise((resolve, reject) => {
-    if (!document.querySelector(`link[href="${LEAFLET_CSS}"]`)) {
-      const link = document.createElement("link");
-      link.rel = "stylesheet";
-      link.href = LEAFLET_CSS;
-      document.head.appendChild(link);
-    }
+  ensureLeafletCss();
 
-    const existingScript = document.querySelector(`script[src="${LEAFLET_JS}"]`);
-    if (existingScript) {
-      existingScript.addEventListener("load", () => resolve(window.L), { once: true });
-      existingScript.addEventListener("error", () => reject(new Error("Failed to load Leaflet map library.")), { once: true });
-      return;
+  leafletPromise = (async () => {
+    for (const url of LEAFLET_JS_URLS) {
+      try {
+        return await loadScriptFromUrl(url);
+      } catch (err) {
+        console.warn(err.message);
+      }
     }
-
-    const script = document.createElement("script");
-    script.src = LEAFLET_JS;
-    script.async = true;
-    script.onload = () => resolve(window.L);
-    script.onerror = () => {
-      leafletPromise = null;
-      reject(new Error("Failed to load Leaflet map library."));
-    };
-    document.head.appendChild(script);
-  });
+    leafletPromise = null;
+    throw new Error("Failed to load Leaflet map library.");
+  })();
 
   return leafletPromise;
 }
@@ -175,9 +224,17 @@ export async function createMswaziMap(containerId, { center = [-4.0065, 39.6050]
   }
 
   async function loadInitialRiderPings() {
-    const { data } = await supabase.from("rider_locations").select("*");
-    if (Array.isArray(data)) {
-      data.forEach((row) => upsertRiderPing(row));
+    try {
+      const { data, error } = await withTimeout(
+        supabase.from("rider_locations").select("*"),
+        6000,
+        "Initial rider locations query"
+      );
+      if (!error && Array.isArray(data)) {
+        data.forEach((row) => upsertRiderPing(row));
+      }
+    } catch (err) {
+      console.warn("loadInitialRiderPings fallback:", err?.message || err);
     }
   }
 

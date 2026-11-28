@@ -69,7 +69,9 @@
       <a href="./stalls.html" class="btn btn-outline">+ Add More Items</a>
     </div>
 
-    <div id="cartGroupsContainer"></div>
+    <div id="cartGroupsContainer">
+      <div class="card cart-vendor-group"><p style="font-size:0.84rem; color:var(--muted);">Loading cart...</p></div>
+    </div>
 
     <div class="card" style="padding:1.15rem; margin-top:1rem; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;" id="cartSummaryBar">
       <div>
@@ -82,7 +84,7 @@
 
   <script type="module">
     import { formatKES, showToast, buildCurrencySelectorHtml, setSelectedCurrencyCode } from "../js/app.js";
-    import { loadCartItems, groupCartByVendor, updateCartItemQuantity, removeCartItem } from "../js/cart.js";
+    import { loadCartItems, groupCartByVendor, updateCartItemQuantity } from "../js/cart.js";
     import { fetchProductById } from "../js/products.js";
 
     document.getElementById("currencyMount").innerHTML = buildCurrencySelectorHtml("cartCurrencySelect");
@@ -92,15 +94,23 @@
     });
 
     window.changeQty = async (productId, nextQty) => {
-      await updateCartItemQuantity(productId, nextQty);
-      showToast("Cart updated");
-      await renderCart();
+      try {
+        await updateCartItemQuantity(productId, nextQty);
+        showToast("Cart updated");
+        await renderCart();
+      } catch (err) {
+        showToast(err?.message || "Could not update cart");
+      }
     };
 
     window.deleteLine = async (productId) => {
-      await removeCartItem(productId);
-      showToast("Item removed");
-      await renderCart();
+      try {
+        await updateCartItemQuantity(productId, 0);
+        showToast("Item removed");
+        await renderCart();
+      } catch (err) {
+        showToast(err?.message || "Could not remove item");
+      }
     };
 
     function isVideoMediaUrl(url = "") {
@@ -138,62 +148,67 @@
 
     async function renderCart() {
       const container = document.getElementById("cartGroupsContainer");
-      const items = await loadCartItems();
-      const { groups, grandTotalKes } = groupCartByVendor(items);
+      try {
+        const items = await loadCartItems();
+        const { groups, grandTotalKes } = groupCartByVendor(items);
 
-      document.getElementById("grandTotalText").textContent = formatKES(grandTotalKes);
-      const checkoutBtn = document.getElementById("proceedCheckoutBtn");
-      checkoutBtn.style.pointerEvents = items.length ? "auto" : "none";
-      checkoutBtn.style.opacity = items.length ? "1" : "0.5";
-      checkoutBtn.setAttribute("aria-disabled", String(!items.length));
+        document.getElementById("grandTotalText").textContent = formatKES(grandTotalKes);
+        const checkoutBtn = document.getElementById("proceedCheckoutBtn");
+        checkoutBtn.style.pointerEvents = items.length ? "auto" : "none";
+        checkoutBtn.style.opacity = items.length ? "1" : "0.5";
+        checkoutBtn.setAttribute("aria-disabled", String(!items.length));
 
-      if (!groups.length) {
-        container.innerHTML = `<div class="card cart-vendor-group"><strong>Your cart is empty</strong><p style="font-size:0.84rem; color:var(--muted); margin-top:0.35rem;">Browse <a href="./stalls.html" style="color:var(--amber-600); font-weight:700;">approved stalls</a> to add items.</p></div>`;
-        return;
-      }
+        if (!groups.length) {
+          container.innerHTML = `<div class="card cart-vendor-group"><strong>Your cart is empty</strong><p style="font-size:0.84rem; color:var(--muted); margin-top:0.35rem;">Browse <a href="./stalls.html" style="color:var(--amber-600); font-weight:700;">approved stalls</a> to add items.</p></div>`;
+          return;
+        }
 
-      const imageMap = await resolveImageMap(items);
+        const imageMap = await resolveImageMap(items);
 
-      container.innerHTML = groups
-        .map(
-          (g) => `
-          <section class="card cart-vendor-group">
-            <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.5rem;">
-              <strong style="font-size:1rem; color:var(--navy-900);">${g.vendor_name}</strong>
-              <strong style="font-size:0.95rem; color:var(--amber-600);">Subtotal: ${formatKES(g.subtotal_kes)}</strong>
-            </div>
-            ${g.items
-              .map((item) => {
-                const mediaUrl = imageMap.get(item.product_id) || "";
-                const thumbHtml = mediaUrl
-                  ? isVideoMediaUrl(mediaUrl)
-                    ? `<video src="${mediaUrl}" muted playsinline></video>`
-                    : `<img src="${mediaUrl}" alt="${item.product_name}" loading="lazy" />`
-                  : `No img`;
+        container.innerHTML = groups
+          .map(
+            (g) => `
+            <section class="card cart-vendor-group">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.5rem;">
+                <strong style="font-size:1rem; color:var(--navy-900);">${g.vendor_name}</strong>
+                <strong style="font-size:0.95rem; color:var(--amber-600);">Subtotal: ${formatKES(g.subtotal_kes)}</strong>
+              </div>
+              ${g.items
+                .map((item) => {
+                  const mediaUrl = imageMap.get(item.product_id) || "";
+                  const thumbHtml = mediaUrl
+                    ? isVideoMediaUrl(mediaUrl)
+                      ? `<video src="${mediaUrl}" muted playsinline></video>`
+                      : `<img src="${mediaUrl}" alt="${item.product_name}" loading="lazy" />`
+                    : `No img`;
 
-                return `
-                  <div class="cart-line">
-                    <div class="cart-item-info">
-                      <div class="cart-item-thumb">${thumbHtml}</div>
-                      <div>
-                        <strong style="font-size:0.9rem; color:var(--navy-900);">${item.product_name}</strong>
-                        <div style="font-size:0.78rem; color:var(--muted);">${formatKES(item.price_kes)} / ${item.unit_label || "unit"}</div>
+                  return `
+                    <div class="cart-line">
+                      <div class="cart-item-info">
+                        <div class="cart-item-thumb">${thumbHtml}</div>
+                        <div>
+                          <strong style="font-size:0.9rem; color:var(--navy-900);">${item.product_name}</strong>
+                          <div style="font-size:0.78rem; color:var(--muted);">${formatKES(item.price_kes)} / ${item.unit_label || "unit"}</div>
+                        </div>
+                      </div>
+                      <div class="qty-controls">
+                        <button class="qty-btn" onclick="changeQty('${item.product_id}', ${Number(item.quantity) - 1})">-</button>
+                        <span style="min-width:24px; text-align:center; font-weight:700;">${item.quantity}</span>
+                        <button class="qty-btn" onclick="changeQty('${item.product_id}', ${Number(item.quantity) + 1})">+</button>
+                        <button class="btn btn-outline" style="padding:0.25rem 0.6rem; font-size:0.75rem;" onclick="deleteLine('${item.product_id}')">Remove</button>
                       </div>
                     </div>
-                    <div class="qty-controls">
-                      <button class="qty-btn" onclick="changeQty('${item.product_id}', ${Number(item.quantity) - 1})">-</button>
-                      <span style="min-width:24px; text-align:center; font-weight:700;">${item.quantity}</span>
-                      <button class="qty-btn" onclick="changeQty('${item.product_id}', ${Number(item.quantity) + 1})">+</button>
-                      <button class="btn btn-outline" style="padding:0.25rem 0.6rem; font-size:0.75rem;" onclick="deleteLine('${item.product_id}')">Remove</button>
-                    </div>
-                  </div>
-                `;
-              })
-              .join("")}
-          </section>
-        `
-        )
-        .join("");
+                  `;
+                })
+                .join("")}
+            </section>
+          `
+          )
+          .join("");
+      } catch (err) {
+        console.warn("renderCart fallback:", err?.message || err);
+        container.innerHTML = `<div class="card cart-vendor-group"><p style="font-size:0.84rem; color:var(--muted);">Unable to load cart items right now. Please refresh.</p></div>`;
+      }
     }
 
     renderCart();

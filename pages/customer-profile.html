@@ -80,7 +80,7 @@
           <label for="phoneInput">Phone Number</label>
           <input class="field" id="phoneInput" type="tel" />
         </div>
-        <button class="btn btn-navy" type="submit">Save Profile</button>
+        <button class="btn btn-navy" type="submit" id="saveProfileBtn">Save Profile</button>
       </form>
     </div>
 
@@ -97,20 +97,37 @@
 
     const AVATAR_BUCKET = "avatars";
     const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+    const PROFILE_TIMEOUT_MS = 7000;
 
-    const { user, profile } = await getCurrentUserContext();
+    function withTimeout(promiseLike, timeoutMs = PROFILE_TIMEOUT_MS) {
+      let timerId = null;
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          reject(new Error("Account request timed out."));
+        }, timeoutMs);
+      });
+
+      return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+        if (timerId !== null) clearTimeout(timerId);
+      });
+    }
+
     const modeBox = document.getElementById("modeSwitchBox");
     const avatarSection = document.getElementById("avatarSection");
     const avatarCircle = document.getElementById("avatarCircle");
     const avatarDisplayName = document.getElementById("avatarDisplayName");
     const avatarEmailText = document.getElementById("avatarEmailText");
     const removeAvatarBtn = document.getElementById("removeAvatarBtn");
+    const saveProfileBtn = document.getElementById("saveProfileBtn");
+
+    let currentUser = null;
+    let currentProfile = null;
 
     function renderAvatar(avatarUrl, nameText) {
-      const cleanName = (nameText || user?.email || "M").trim();
+      const cleanName = (nameText || currentUser?.email || "M").trim();
       const initial = cleanName.charAt(0).toUpperCase();
       avatarDisplayName.textContent = cleanName;
-      avatarEmailText.textContent = user?.email || "";
+      avatarEmailText.textContent = currentUser?.email || "";
 
       if (avatarUrl) {
         avatarCircle.innerHTML = `<img src="${avatarUrl}" alt="${cleanName}" />`;
@@ -121,104 +138,140 @@
       }
     }
 
-    if (user && profile) {
-      avatarSection.style.display = "flex";
-      document.getElementById("fullNameInput").value = profile.full_name || "";
-      document.getElementById("phoneInput").value = profile.phone_number || "";
-      renderAvatar(profile.avatar_url, profile.full_name);
+    async function initAccountPage() {
+      try {
+        const ctx = await withTimeout(getCurrentUserContext(), 6000);
+        currentUser = ctx?.user || null;
+        currentProfile = ctx?.profile || null;
+      } catch (err) {
+        console.warn("initAccountPage fallback:", err?.message || err);
+      }
 
-      document.getElementById("avatarFileInput").addEventListener("change", async (e) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
+      if (currentUser && currentProfile) {
+        avatarSection.style.display = "flex";
+        document.getElementById("fullNameInput").value = currentProfile.full_name || "";
+        document.getElementById("phoneInput").value = currentProfile.phone_number || "";
+        renderAvatar(currentProfile.avatar_url, currentProfile.full_name);
 
-        if (!file.type.startsWith("image/")) {
-          showToast("Select a JPG, PNG, or WebP image.");
-          e.target.value = "";
-          return;
-        }
-        if (file.size > MAX_AVATAR_BYTES) {
-          showToast("Profile photo must be 2 MB or smaller.");
-          e.target.value = "";
-          return;
-        }
+        modeBox.innerHTML = `
+          <button type="button" class="btn ${currentProfile.active_mode === "SHOP" ? "btn-amber" : "btn-outline"}" id="toShopBtn">SHOP Mode</button>
+          <button type="button" class="btn ${currentProfile.active_mode === "MY_BUSINESS" ? "btn-amber" : "btn-outline"}" id="toBizBtn">MY BUSINESS Mode</button>
+        `;
 
-        try {
-          showToast("Uploading profile photo...");
-          const ext = (file.name.split(".").pop() || "jpg").toLowerCase();
-          const filePath = `${user.id}/avatar.${ext}`;
+        document.getElementById("toShopBtn").onclick = () => switchAccountMode(currentUser.id, "SHOP");
+        document.getElementById("toBizBtn").onclick = () => switchAccountMode(currentUser.id, "MY_BUSINESS");
+      } else {
+        modeBox.innerHTML = `<a href="./login.html" class="btn btn-amber">Sign In to Manage Account →</a>`;
+      }
+    }
 
-          const { error: uploadError } = await supabase.storage
-            .from(AVATAR_BUCKET)
-            .upload(filePath, file, { upsert: true, contentType: file.type });
+    document.getElementById("avatarFileInput").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
 
-          if (uploadError) throw uploadError;
+      if (!currentUser) {
+        showToast("Please sign in first.");
+        e.target.value = "";
+        return;
+      }
 
-          const { data } = supabase.storage.from(AVATAR_BUCKET).getPublicUrl(filePath);
-          const freshUrl = `${data.publicUrl}?t=${Date.now()}`;
+      if (!file.type.startsWith("image/")) {
+        showToast("Select a JPG, PNG, or WebP image.");
+        e.target.value = "";
+        return;
+      }
+      if (file.size > MAX_AVATAR_BYTES) {
+        showToast("Profile photo must be 2 MB or smaller.");
+        e.target.value = "";
+        return;
+      }
 
-          const { error: dbError } = await supabase
+      try {
+        showToast("Uploading profile photo...");
+        const ext = (file.name.split(".").pop() || "jpg").toLowerCase();
+        const filePath = `${currentUser.id}/avatar.${ext}`;
+
+        const { error: uploadError } = await withTimeout(
+          supabase.storage.from(AVATAR_BUCKET).upload(filePath, file, { upsert: true, contentType: file.type }),
+          10000
+        );
+
+        if (uploadError) throw uploadError;
+
+        const { data } = supabase.storage.from(AVATAR_BUCKET).getPublicUrl(filePath);
+        const freshUrl = `${data.publicUrl}?t=${Date.now()}`;
+
+        const { error: dbError } = await withTimeout(
+          supabase.from("profiles").update({ avatar_url: freshUrl }).eq("id", currentUser.id)
+        );
+
+        if (dbError) throw dbError;
+
+        if (currentProfile) currentProfile.avatar_url = freshUrl;
+        renderAvatar(freshUrl, document.getElementById("fullNameInput").value);
+        showToast("Profile photo updated");
+      } catch (err) {
+        showToast(err?.message || "Failed to upload profile photo");
+      } finally {
+        e.target.value = "";
+      }
+    });
+
+    removeAvatarBtn.addEventListener("click", async () => {
+      if (!currentUser) return;
+      try {
+        const { error } = await withTimeout(
+          supabase.from("profiles").update({ avatar_url: null }).eq("id", currentUser.id)
+        );
+
+        if (error) throw error;
+        if (currentProfile) currentProfile.avatar_url = null;
+        renderAvatar(null, document.getElementById("fullNameInput").value);
+        showToast("Profile photo removed");
+      } catch (err) {
+        showToast(err?.message || "Could not remove photo");
+      }
+    });
+
+    document.getElementById("profileForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!currentUser) {
+        showToast("Please sign in to save your profile.");
+        return;
+      }
+
+      const nextName = document.getElementById("fullNameInput").value.trim();
+      saveProfileBtn.disabled = true;
+      saveProfileBtn.textContent = "Saving...";
+
+      try {
+        const { error } = await withTimeout(
+          supabase
             .from("profiles")
-            .update({ avatar_url: freshUrl })
-            .eq("id", user.id);
-
-          if (dbError) throw dbError;
-
-          profile.avatar_url = freshUrl;
-          renderAvatar(freshUrl, document.getElementById("fullNameInput").value);
-          showToast("Profile photo updated");
-        } catch (err) {
-          showToast(err.message || "Failed to upload profile photo");
-        } finally {
-          e.target.value = "";
-        }
-      });
-
-      removeAvatarBtn.addEventListener("click", async () => {
-        try {
-          const { error } = await supabase
-            .from("profiles")
-            .update({ avatar_url: null })
-            .eq("id", user.id);
-
-          if (error) throw error;
-          profile.avatar_url = null;
-          renderAvatar(null, document.getElementById("fullNameInput").value);
-          showToast("Profile photo removed");
-        } catch (err) {
-          showToast(err.message);
-        }
-      });
-
-      modeBox.innerHTML = `
-        <button class="btn ${profile.active_mode === "SHOP" ? "btn-amber" : "btn-outline"}" id="toShopBtn">SHOP Mode</button>
-        <button class="btn ${profile.active_mode === "MY_BUSINESS" ? "btn-amber" : "btn-outline"}" id="toBizBtn">MY BUSINESS Mode</button>
-      `;
-
-      document.getElementById("toShopBtn").onclick = () => switchAccountMode(user.id, "SHOP");
-      document.getElementById("toBizBtn").onclick = () => switchAccountMode(user.id, "MY_BUSINESS");
-
-      document.getElementById("profileForm").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const nextName = document.getElementById("fullNameInput").value.trim();
-        const { error } = await supabase
-          .from("profiles")
-          .update({
-            full_name: nextName,
-            phone_number: document.getElementById("phoneInput").value.trim()
-          })
-          .eq("id", user.id);
+            .update({
+              full_name: nextName,
+              phone_number: document.getElementById("phoneInput").value.trim()
+            })
+            .eq("id", currentUser.id)
+        );
 
         if (error) showToast(error.message);
         else {
-          renderAvatar(profile.avatar_url, nextName);
+          if (currentProfile) currentProfile.full_name = nextName;
+          renderAvatar(currentProfile?.avatar_url || null, nextName);
           showToast("Profile updated");
         }
-      });
-    } else {
-      modeBox.innerHTML = `<a href="./login.html" class="btn btn-amber">Sign In to Manage Account →</a>`;
-    }
+      } catch (err) {
+        showToast(err?.message || "Failed to update profile");
+      } finally {
+        saveProfileBtn.disabled = false;
+        saveProfileBtn.textContent = "Save Profile";
+      }
+    });
 
     document.getElementById("signOutBtn").addEventListener("click", signOutAccount);
+
+    initAccountPage();
   </script>
 </body>
 </html>

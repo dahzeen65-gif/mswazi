@@ -57,7 +57,7 @@
 
       <aside class="card" style="padding:1.2rem;" id="summaryCard">
         <h2 style="font-size:1rem; font-weight:800; color:var(--navy-900); margin-bottom:0.75rem;">Direct Vendor Sub-Orders</h2>
-        <div id="breakdownList"></div>
+        <div id="breakdownList"><p style="font-size:0.84rem; color:var(--muted);">Loading sub-order summary...</p></div>
         <div style="border-top:1px solid var(--border); margin-top:0.5rem; padding-top:0.8rem; display:flex; justify-content:space-between;">
           <span style="font-weight:700;">Combined Total</span>
           <strong style="font-size:1.15rem; color:var(--navy-900);" id="summaryTotal">KES 0</strong>
@@ -86,30 +86,24 @@
       renderSummary();
     });
 
-    const areas = await fetchServiceAreas();
-    const activeAreas = areas.filter((a) => a.is_active);
-    const areaSelect = document.getElementById("areaSelect");
-    areaSelect.innerHTML = activeAreas.map((a) => `<option value="${a.slug}">${a.name} (${a.sub_county})</option>`).join("");
-    const saved = getSavedAreaSlug();
-    if (activeAreas.some((a) => a.slug === saved)) areaSelect.value = saved;
-
     const paymentMethodSelect = document.getElementById("paymentMethod");
+    const mpesaPhoneGroup = document.getElementById("mpesaPhoneGroup");
     const phoneInput = document.getElementById("phoneInput");
-
-    const items = await loadCartItems();
-    const { groups, grandTotalKes } = groupCartByVendor(items);
-
     const placeOrderBtn = document.getElementById("placeOrderBtn");
-    if (!items.length) {
-      placeOrderBtn.disabled = true;
+    const areaSelect = document.getElementById("areaSelect");
+
+    let cartItems = [];
+    let enrichedGroups = [];
+    let grandTotalKes = 0;
+
+    function syncPaymentPhoneVisibility() {
+      const isMpesa = paymentMethodSelect.value === "MPESA";
+      mpesaPhoneGroup.style.display = isMpesa ? "block" : "none";
+      phoneInput.required = isMpesa;
     }
 
-    const enrichedGroups = await Promise.all(
-      groups.map(async (g) => {
-        const vendor = await fetchVendorByIdOrSlug(g.vendor_id);
-        return { ...g, vendor };
-      })
-    );
+    paymentMethodSelect.addEventListener("change", syncPaymentPhoneVisibility);
+    syncPaymentPhoneVisibility();
 
     function isImageUrl(url = "") {
       return Boolean(url) && !/\.(mp4|webm|mov)(\?|$)/i.test(String(url));
@@ -165,11 +159,47 @@
       document.getElementById("summaryTotal").textContent = formatKES(grandTotalKes);
     }
 
-    renderSummary();
+    async function initCheckout() {
+      try {
+        const [areas, loadedItems] = await Promise.all([
+          fetchServiceAreas().catch(() => []),
+          loadCartItems().catch(() => [])
+        ]);
+
+        const activeAreas = Array.isArray(areas) ? areas.filter((a) => a.is_active) : [];
+        areaSelect.innerHTML = activeAreas.length
+          ? activeAreas.map((a) => `<option value="${a.slug}">${a.name} (${a.sub_county})</option>`).join("")
+          : `<option value="miritini">Miritini (Jomvu)</option>`;
+
+        const saved = getSavedAreaSlug();
+        if (activeAreas.some((a) => a.slug === saved)) {
+          areaSelect.value = saved;
+        }
+
+        cartItems = Array.isArray(loadedItems) ? loadedItems : [];
+        const grouped = groupCartByVendor(cartItems);
+        grandTotalKes = grouped.grandTotalKes;
+
+        if (!cartItems.length) {
+          placeOrderBtn.disabled = true;
+        }
+
+        enrichedGroups = await Promise.all(
+          grouped.groups.map(async (g) => {
+            const vendor = await fetchVendorByIdOrSlug(g.vendor_id).catch(() => null);
+            return { ...g, vendor };
+          })
+        );
+      } catch (err) {
+        console.warn("initCheckout warning:", err?.message || err);
+      } finally {
+        renderSummary();
+      }
+    }
 
     document.getElementById("checkoutForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      if (!items.length) return;
+      if (!cartItems.length) return;
 
       const fb = document.getElementById("checkoutFeedback");
       placeOrderBtn.disabled = true;
@@ -177,7 +207,7 @@
 
       try {
         const res = await placeCombinedOrder({
-          items,
+          items: cartItems,
           areaSlug: areaSelect.value,
           deliveryAddress: document.getElementById("addressInput").value,
           paymentMethod: paymentMethodSelect.value,
@@ -189,11 +219,13 @@
           window.location.href = "./orders.html";
         }, 1100);
       } catch (err) {
-        fb.textContent = err.message;
+        fb.textContent = err?.message || "Could not place order.";
         placeOrderBtn.disabled = false;
         placeOrderBtn.textContent = "Place Combined Order →";
       }
     });
+
+    initCheckout();
   </script>
 </body>
 </html>

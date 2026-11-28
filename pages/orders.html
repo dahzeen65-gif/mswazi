@@ -70,7 +70,9 @@
       <div id="riderMiniMap" class="mini-map-canvas"></div>
     </section>
 
-    <div id="ordersList"></div>
+    <div id="ordersList">
+      <div class="card order-card"><p style="font-size:0.84rem; color:var(--muted);">Loading your orders...</p></div>
+    </div>
   </main>
 
   <script type="module">
@@ -100,6 +102,20 @@
     };
 
     const TRACKABLE_STATUSES = new Set(["PICKED_UP", "IN_TRANSIT"]);
+    const ORDERS_PAGE_TIMEOUT_MS = 7000;
+
+    function withTimeout(promiseLike, timeoutMs = ORDERS_PAGE_TIMEOUT_MS) {
+      let timerId = null;
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          reject(new Error("Orders request timed out."));
+        }, timeoutMs);
+      });
+
+      return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+        if (timerId !== null) clearTimeout(timerId);
+      });
+    }
 
     document.getElementById("currencyMount").innerHTML = buildCurrencySelectorHtml("ordersCurrencySelect");
     document.getElementById("ordersCurrencySelect").addEventListener("change", (e) => {
@@ -143,14 +159,18 @@
         return;
       }
 
-      miniMapInstance = await createMswaziMap("riderMiniMap");
-      const { data } = await supabase.from("rider_locations").select("*");
-      if (Array.isArray(data)) {
-        data.forEach((row) => {
-          const key = row.trusted_rider_id || row.id;
-          if (key) latestRiderPings.set(key, row);
-          miniMapInstance.upsertRiderPing(row);
-        });
+      miniMapInstance = await withTimeout(createMswaziMap("riderMiniMap"), 9000);
+      try {
+        const { data } = await withTimeout(supabase.from("rider_locations").select("*"), 6000);
+        if (Array.isArray(data)) {
+          data.forEach((row) => {
+            const key = row.trusted_rider_id || row.id;
+            if (key) latestRiderPings.set(key, row);
+            miniMapInstance.upsertRiderPing(row);
+          });
+        }
+      } catch (err) {
+        console.warn("Initial rider pings fallback:", err?.message || err);
       }
 
       unsubscribeRiderMap = miniMapInstance.subscribeRealtime({
@@ -191,9 +211,14 @@
       miniMapCard.classList.add("open");
       miniMapCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
 
-      await ensureMiniMapReady();
-      updateMiniMapReadout(riderId);
-      focusTrackedRider(false);
+      try {
+        await ensureMiniMapReady();
+        updateMiniMapReadout(riderId);
+        focusTrackedRider(false);
+      } catch (err) {
+        miniMapCoords.textContent = "Live map could not load right now. Try again shortly.";
+        showToast(err?.message || "Could not load rider map");
+      }
     };
 
     window.submitProof = async (subOrderId) => {
@@ -204,7 +229,7 @@
         showToast("Payment reference submitted to stall");
         await renderOrders();
       } catch (err) {
-        showToast(err.message);
+        showToast(err?.message || "Could not submit payment reference");
       }
     };
 
@@ -215,7 +240,7 @@
         showToast(nextLate ? "Marked as running late" : "Running late flag cleared");
         await renderOrders();
       } catch (err) {
-        showToast(err.message);
+        showToast(err?.message || "Could not update order status");
       }
     };
 
@@ -251,8 +276,8 @@
       }
       isRendering = true;
 
+      const listEl = document.getElementById("ordersList");
       try {
-        const listEl = document.getElementById("ordersList");
         const orders = await fetchCustomerOrders();
 
         if (!orders.length) {
@@ -357,6 +382,9 @@
             `;
           })
           .join("");
+      } catch (err) {
+        console.warn("renderOrders fallback:", err?.message || err);
+        listEl.innerHTML = `<div class="card order-card"><p style="font-size:0.84rem; color:var(--muted);">Unable to load orders right now. Please refresh.</p></div>`;
       } finally {
         isRendering = false;
         if (queuedRender) {

@@ -49,12 +49,12 @@
     <div class="dash-split">
       <section class="card dash-panel">
         <h2 style="font-size:1.05rem; font-weight:800; color:var(--navy-900); margin-bottom:0.5rem;">Stall Approvals &amp; Subscription Plans</h2>
-        <div id="adminVendorsList"></div>
+        <div id="adminVendorsList"><p style="font-size:0.84rem; color:var(--muted);">Loading stalls...</p></div>
       </section>
 
       <section class="card dash-panel">
         <h2 style="font-size:1.05rem; font-weight:800; color:var(--navy-900); margin-bottom:0.5rem;">Service Areas</h2>
-        <div id="adminAreasList"></div>
+        <div id="adminAreasList"><p style="font-size:0.84rem; color:var(--muted);">Loading service areas...</p></div>
       </section>
     </div>
   </main>
@@ -67,20 +67,58 @@
     import { createMswaziMap } from "../js/map.js";
     import { updateVendorSubscriptionPlan } from "../js/vendors.js";
 
+    const ADMIN_TIMEOUT_MS = 7000;
+    let adminMap = null;
+    let isReloading = false;
+
+    function withTimeout(promiseLike, timeoutMs = ADMIN_TIMEOUT_MS) {
+      let timerId = null;
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          reject(new Error("Admin operation timed out."));
+        }, timeoutMs);
+      });
+
+      return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+        if (timerId !== null) clearTimeout(timerId);
+      });
+    }
+
     document.getElementById("currencyMount").innerHTML = buildCurrencySelectorHtml("adminCurrencySelect");
     document.getElementById("adminCurrencySelect").addEventListener("change", (e) => {
       setSelectedCurrencyCode(e.target.value);
       loadAdminData();
     });
 
-    const adminMap = await createMswaziMap("adminMap");
-    await adminMap.loadInitialRiderPings();
-    adminMap.subscribeRealtime({ onStallChange: () => loadAdminData() });
+    async function initMapSafely() {
+      try {
+        adminMap = await withTimeout(createMswaziMap("adminMap"), 9000);
+        await adminMap.loadInitialRiderPings();
+        adminMap.subscribeRealtime({
+          onStallChange: () => {
+            if (!isReloading) loadAdminData();
+          }
+        });
+      } catch (err) {
+        console.warn("Admin map fallback:", err?.message || err);
+        const mapEl = document.getElementById("adminMap");
+        if (mapEl && !mapEl.hasChildNodes()) {
+          mapEl.innerHTML = `<div style="padding:1rem; font-size:0.84rem; color:var(--muted);">Map view unavailable right now. Operations lists remain active below.</div>`;
+        }
+      }
+    }
 
     window.setVendorApproval = async (vendorId, status) => {
-      await supabase.from("vendors").update({ approval_status: status }).eq("id", vendorId);
-      showToast(`Vendor marked ${status}`);
-      await loadAdminData();
+      try {
+        const { error } = await withTimeout(
+          supabase.from("vendors").update({ approval_status: status }).eq("id", vendorId)
+        );
+        if (error) throw new Error(error.message || "Could not update vendor status.");
+        showToast(`Vendor marked ${status}`);
+        await loadAdminData();
+      } catch (err) {
+        showToast(err?.message || "Failed to update vendor approval.");
+      }
     };
 
     window.approveRenewal = async (vendorId, planTier, billingCycle) => {
@@ -89,14 +127,21 @@
         showToast(`Subscription renewed (${planTier} · ${billingCycle})`);
         await loadAdminData();
       } catch (err) {
-        showToast(err.message);
+        showToast(err?.message || "Could not renew subscription.");
       }
     };
 
     window.toggleAreaActive = async (slug, currentActive) => {
-      await supabase.from("service_areas").update({ is_active: !currentActive }).eq("slug", slug);
-      showToast(`Area ${slug} updated`);
-      await loadAdminData();
+      try {
+        const { error } = await withTimeout(
+          supabase.from("service_areas").update({ is_active: !currentActive }).eq("slug", slug)
+        );
+        if (error) throw new Error(error.message || "Could not update service area.");
+        showToast(`Area ${slug} updated`);
+        await loadAdminData();
+      } catch (err) {
+        showToast(err?.message || "Failed to toggle service area.");
+      }
     };
 
     function getPlanPriceLabel(planTier, billingCycle) {
@@ -108,73 +153,92 @@
     }
 
     async function loadAdminData() {
-      const areas = await fetchServiceAreas();
-      adminMap.renderAreas(areas, MSWAZI_CONFIG.defaultAreaSlug);
-
-      const { data: vendors } = await supabase
-        .from("vendors")
-        .select("*")
-        .order("created_at", { ascending: false });
-
-      const vendorList = Array.isArray(vendors) ? vendors : [];
-      adminMap.renderStalls(vendorList.filter((v) => v.approval_status === "APPROVED"));
+      if (isReloading) return;
+      isReloading = true;
 
       const vEl = document.getElementById("adminVendorsList");
-      vEl.innerHTML = vendorList.length
-        ? vendorList
-            .map((v) => {
-              const tier = v.plan_tier || "STANDARD";
-              const cycle = v.billing_cycle || "MONTHLY";
-              const subStatus = v.subscription_status || "LAUNCH_FREE";
-              const refText = v.last_payment_ref ? v.last_payment_ref : "None logged";
-              const priceLabel = getPlanPriceLabel(tier, cycle);
-              const expiryLabel = v.subscription_expires_at
-                ? new Date(v.subscription_expires_at).toLocaleDateString()
-                : "3-mo launch window";
+      const aEl = document.getElementById("adminAreasList");
 
-              return `
+      try {
+        const areas = await fetchServiceAreas();
+        if (adminMap) adminMap.renderAreas(areas, MSWAZI_CONFIG.defaultAreaSlug);
+
+        let vendorList = [];
+        try {
+          const { data: vendors, error } = await withTimeout(
+            supabase.from("vendors").select("*").order("created_at", { ascending: false })
+          );
+          if (!error && Array.isArray(vendors)) {
+            vendorList = vendors;
+          }
+        } catch (err) {
+          console.warn("Admin vendors fetch fallback:", err?.message || err);
+        }
+
+        if (adminMap) {
+          adminMap.renderStalls(vendorList.filter((v) => v.approval_status === "APPROVED"));
+        }
+
+        vEl.innerHTML = vendorList.length
+          ? vendorList
+              .map((v) => {
+                const tier = v.plan_tier || "STANDARD";
+                const cycle = v.billing_cycle || "MONTHLY";
+                const subStatus = v.subscription_status || "LAUNCH_FREE";
+                const refText = v.last_payment_ref ? v.last_payment_ref : "None logged";
+                const priceLabel = getPlanPriceLabel(tier, cycle);
+                const expiryLabel = v.subscription_expires_at
+                  ? new Date(v.subscription_expires_at).toLocaleDateString()
+                  : "3-mo launch window";
+
+                return `
+                  <div class="dash-row">
+                    <div>
+                      <strong style="font-size:0.9rem; color:var(--navy-900);">${v.business_name}</strong>
+                      <div style="font-size:0.76rem; color:var(--muted);">${v.category} · ${v.area_slug} · Approval: <strong>${v.approval_status}</strong></div>
+                      <div style="margin-top:0.2rem;">
+                        <span class="sub-pill ${tier === "SPOTLIGHT" ? "spotlight-pill" : ""}">
+                          ${tier} · ${cycle} (${priceLabel}) · ${subStatus}
+                        </span>
+                      </div>
+                      <div style="font-size:0.74rem; color:var(--navy-800); margin-top:0.2rem;">
+                        Renewal Ref: <strong>${refText}</strong> · Valid until: ${expiryLabel}
+                      </div>
+                    </div>
+                    <div class="admin-actions">
+                      <button class="btn btn-amber" style="padding:0.35rem 0.65rem; font-size:0.75rem;" onclick="setVendorApproval('${v.id}', 'APPROVED')">Approve</button>
+                      <button class="btn btn-outline" style="padding:0.35rem 0.65rem; font-size:0.75rem;" onclick="approveRenewal('${v.id}', '${tier}', '${cycle}')">Confirm Renewal</button>
+                      <button class="btn btn-outline" style="padding:0.35rem 0.65rem; font-size:0.75rem;" onclick="setVendorApproval('${v.id}', 'REJECTED')">Reject</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join("")
+          : `<p style="font-size:0.84rem; color:var(--muted);">No vendor applications found in database yet.</p>`;
+
+        aEl.innerHTML = Array.isArray(areas) && areas.length
+          ? areas
+              .map(
+                (a) => `
                 <div class="dash-row">
                   <div>
-                    <strong style="font-size:0.9rem; color:var(--navy-900);">${v.business_name}</strong>
-                    <div style="font-size:0.76rem; color:var(--muted);">${v.category} · ${v.area_slug} · Approval: <strong>${v.approval_status}</strong></div>
-                    <div style="margin-top:0.2rem;">
-                      <span class="sub-pill ${tier === "SPOTLIGHT" ? "spotlight-pill" : ""}">
-                        ${tier} · ${cycle} (${priceLabel}) · ${subStatus}
-                      </span>
-                    </div>
-                    <div style="font-size:0.74rem; color:var(--navy-800); margin-top:0.2rem;">
-                      Renewal Ref: <strong>${refText}</strong> · Valid until: ${expiryLabel}
-                    </div>
+                    <strong style="font-size:0.9rem; color:var(--navy-900);">${a.name}</strong>
+                    <div style="font-size:0.76rem; color:var(--muted);">${a.sub_county} · Nearby: ${(a.nearby_slugs || []).join(", ") || "None"}</div>
                   </div>
-                  <div class="admin-actions">
-                    <button class="btn btn-amber" style="padding:0.35rem 0.65rem; font-size:0.75rem;" onclick="setVendorApproval('${v.id}', 'APPROVED')">Approve</button>
-                    <button class="btn btn-outline" style="padding:0.35rem 0.65rem; font-size:0.75rem;" onclick="approveRenewal('${v.id}', '${tier}', '${cycle}')">Confirm Renewal</button>
-                    <button class="btn btn-outline" style="padding:0.35rem 0.65rem; font-size:0.75rem;" onclick="setVendorApproval('${v.id}', 'REJECTED')">Reject</button>
-                  </div>
+                  <button class="btn ${a.is_active ? "btn-outline" : "btn-amber"}" onclick="toggleAreaActive('${a.slug}', ${Boolean(a.is_active)})">
+                    ${a.is_active ? "Deactivate" : "Activate"}
+                  </button>
                 </div>
-              `;
-            })
-            .join("")
-        : `<p style="font-size:0.84rem; color:var(--muted);">No vendor applications found in database yet.</p>`;
-
-      const aEl = document.getElementById("adminAreasList");
-      aEl.innerHTML = areas
-        .map(
-          (a) => `
-          <div class="dash-row">
-            <div>
-              <strong style="font-size:0.9rem; color:var(--navy-900);">${a.name}</strong>
-              <div style="font-size:0.76rem; color:var(--muted);">${a.sub_county} · Nearby: ${(a.nearby_slugs || []).join(", ") || "None"}</div>
-            </div>
-            <button class="btn ${a.is_active ? "btn-outline" : "btn-amber"}" onclick="toggleAreaActive('${a.slug}', ${Boolean(a.is_active)})">
-              ${a.is_active ? "Deactivate" : "Activate"}
-            </button>
-          </div>
-        `
-        )
-        .join("");
+              `
+              )
+              .join("")
+          : `<p style="font-size:0.84rem; color:var(--muted);">No service areas available.</p>`;
+      } finally {
+        isReloading = false;
+      }
     }
 
+    initMapSafely();
     loadAdminData();
   </script>
 </body>

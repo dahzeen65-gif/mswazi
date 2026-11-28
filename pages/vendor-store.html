@@ -129,7 +129,11 @@
   </section>
 
   <main class="container section">
-    <div class="product-grid" id="productsContainer"></div>
+    <div class="product-grid" id="productsContainer">
+      <div class="card product-card" style="grid-column:1/-1;">
+        <span class="prod-desc">Loading stall items...</span>
+      </div>
+    </div>
   </main>
 
   <script type="module">
@@ -151,13 +155,17 @@
     let vendor = null;
     let products = [];
 
-    function withTimeout(promise, ms = LOAD_TIMEOUT_MS) {
-      return Promise.race([
-        promise,
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("Request timed out while loading stall data.")), ms)
-        )
-      ]);
+    function withTimeout(promiseLike, ms = LOAD_TIMEOUT_MS) {
+      let timerId = null;
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          reject(new Error("Request timed out while loading stall data."));
+        }, ms);
+      });
+
+      return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+        if (timerId !== null) clearTimeout(timerId);
+      });
     }
 
     function sortProductsByVendorArrangement(list) {
@@ -223,8 +231,12 @@
         showToast(`${prod.name} is currently out of stock`);
         return;
       }
-      await addProductToCart({ product: prod, vendor, quantity: 1 });
-      showToast(`Added ${prod.name} to cart`);
+      try {
+        await withTimeout(addProductToCart({ product: prod, vendor, quantity: 1 }), 6000);
+        showToast(`Added ${prod.name} to cart`);
+      } catch (err) {
+        showToast(err?.message || `Could not add ${prod.name} to cart`);
+      }
     };
 
     window.selectProductMedia = (productId, mediaIndex) => {

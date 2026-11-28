@@ -4,6 +4,8 @@ import { MSWAZI_CONFIG } from "./config.js";
 import { getCurrentUserContext } from "./app.js";
 import { readLocalCart, writeLocalCart } from "./cart.js";
 
+const QUERY_TIMEOUT_MS = 7000;
+
 const DEMO_PRODUCTS = [
   {
     id: "p-1",
@@ -85,6 +87,19 @@ const DEMO_PRODUCTS = [
   }
 ];
 
+function runWithTimeout(promiseLike, timeoutMs = QUERY_TIMEOUT_MS) {
+  let timerId = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      reject(new Error("Supabase products request timed out."));
+    }, timeoutMs);
+  });
+
+  return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+    if (timerId !== null) clearTimeout(timerId);
+  });
+}
+
 function sortByDisplayOrder(list) {
   return [...list].sort((a, b) => {
     const aOrder = Number.isFinite(Number(a.sort_order)) ? Number(a.sort_order) : 9999;
@@ -98,18 +113,20 @@ export async function fetchProductsByVendor(vendorId) {
   if (!vendorId) return [];
 
   try {
-    const { data, error } = await supabase
-      .from("products")
-      .select("*")
-      .eq("vendor_id", vendorId)
-      .order("sort_order", { ascending: true })
-      .order("created_at", { ascending: false });
+    const { data, error } = await runWithTimeout(
+      supabase
+        .from("products")
+        .select("*")
+        .eq("vendor_id", vendorId)
+        .order("sort_order", { ascending: true })
+        .order("created_at", { ascending: false })
+    );
 
     if (!error && Array.isArray(data) && data.length > 0) {
       return sortByDisplayOrder(data);
     }
-  } catch {
-    // Handled below
+  } catch (err) {
+    console.warn("fetchProductsByVendor fallback:", err?.message || err);
   }
 
   return MSWAZI_CONFIG.demoMode
@@ -121,28 +138,32 @@ export async function fetchProductById(productId) {
   if (!productId) return null;
 
   try {
-    const { data, error } = await supabase
-      .from("products")
-      .select("*")
-      .eq("id", productId)
-      .maybeSingle();
+    const { data, error } = await runWithTimeout(
+      supabase
+        .from("products")
+        .select("*")
+        .eq("id", productId)
+        .maybeSingle()
+    );
 
     if (!error && data) {
       return data;
     }
-  } catch {
-    // Handled below
+  } catch (err) {
+    console.warn("fetchProductById fallback:", err?.message || err);
   }
 
   if (!MSWAZI_CONFIG.demoMode) return null;
-  return DEMO_PRODUCTS.find((p) => p.id === productId) || DEMO_PRODUCTS[0];
+  return DEMO_PRODUCTS.find((p) => p.id === productId) || null;
 }
 
 export async function toggleProductAvailability(productId, isAvailable) {
-  const { error } = await supabase
-    .from("products")
-    .update({ is_available: Boolean(isAvailable) })
-    .eq("id", productId);
+  const { error } = await runWithTimeout(
+    supabase
+      .from("products")
+      .update({ is_available: Boolean(isAvailable) })
+      .eq("id", productId)
+  );
 
   if (error) {
     throw new Error(error.message || "Could not update item availability.");
@@ -151,11 +172,21 @@ export async function toggleProductAvailability(productId, isAvailable) {
 
 export async function addProductToCart({ product, vendor, quantity = 1 }) {
   const qty = Math.max(1, Number(quantity) || 1);
+  const mediaList = Array.isArray(product.media) ? product.media : [];
+  const primaryImageUrl =
+    mediaList.find((m) => m.type === "image")?.url ||
+    mediaList[0]?.url ||
+    product.image_url ||
+    null;
+
   const localItems = readLocalCart();
   const existing = localItems.find((i) => i.product_id === product.id);
 
   if (existing) {
     existing.quantity += qty;
+    if (!existing.media_url && primaryImageUrl) {
+      existing.media_url = primaryImageUrl;
+    }
   } else {
     localItems.push({
       product_id: product.id,
@@ -164,6 +195,7 @@ export async function addProductToCart({ product, vendor, quantity = 1 }) {
       unit_label: product.unit_label || "unit",
       vendor_id: vendor?.id || product.vendor_id,
       vendor_name: vendor?.business_name || "MSWAZI Stall",
+      media_url: primaryImageUrl,
       quantity: qty
     });
   }
@@ -171,25 +203,31 @@ export async function addProductToCart({ product, vendor, quantity = 1 }) {
 
   const { user } = await getCurrentUserContext();
   if (user) {
-    const { data: dbRow } = await supabase
-      .from("cart_items")
-      .select("id, quantity")
-      .eq("user_id", user.id)
-      .eq("product_id", product.id)
-      .maybeSingle();
+    const { data: dbRow } = await runWithTimeout(
+      supabase
+        .from("cart_items")
+        .select("id, quantity")
+        .eq("user_id", user.id)
+        .eq("product_id", product.id)
+        .maybeSingle()
+    );
 
     if (dbRow) {
-      await supabase
-        .from("cart_items")
-        .update({ quantity: Number(dbRow.quantity || 0) + qty })
-        .eq("id", dbRow.id);
+      await runWithTimeout(
+        supabase
+          .from("cart_items")
+          .update({ quantity: Number(dbRow.quantity || 0) + qty })
+          .eq("id", dbRow.id)
+      );
     } else {
-      await supabase.from("cart_items").insert({
-        user_id: user.id,
-        product_id: product.id,
-        vendor_id: vendor?.id || product.vendor_id,
-        quantity: qty
-      });
+      await runWithTimeout(
+        supabase.from("cart_items").insert({
+          user_id: user.id,
+          product_id: product.id,
+          vendor_id: vendor?.id || product.vendor_id,
+          quantity: qty
+        })
+      );
     }
   }
 }
@@ -224,27 +262,37 @@ export async function addProductToCart({ product, vendor, quantity = 1 }) {
   }
   writeLocalCart(localItems);
 
-  const { user } = await getCurrentUserContext();
-  if (user) {
-    const { data: dbRow } = await supabase
-      .from("cart_items")
-      .select("id, quantity")
-      .eq("user_id", user.id)
-      .eq("product_id", product.id)
-      .maybeSingle();
+  try {
+    const { user } = await getCurrentUserContext();
+    if (user) {
+      const { data: dbRow } = await runWithTimeout(
+        supabase
+          .from("cart_items")
+          .select("id, quantity")
+          .eq("user_id", user.id)
+          .eq("product_id", product.id)
+          .maybeSingle()
+      );
 
-    if (dbRow) {
-      await supabase
-        .from("cart_items")
-        .update({ quantity: Number(dbRow.quantity || 0) + qty })
-        .eq("id", dbRow.id);
-    } else {
-      await supabase.from("cart_items").insert({
-        user_id: user.id,
-        product_id: product.id,
-        vendor_id: vendor?.id || product.vendor_id,
-        quantity: qty
-      });
+      if (dbRow) {
+        await runWithTimeout(
+          supabase
+            .from("cart_items")
+            .update({ quantity: Number(dbRow.quantity || 0) + qty })
+            .eq("id", dbRow.id)
+        );
+      } else {
+        await runWithTimeout(
+          supabase.from("cart_items").insert({
+            user_id: user.id,
+            product_id: product.id,
+            vendor_id: vendor?.id || product.vendor_id,
+            quantity: qty
+          })
+        );
+      }
     }
+  } catch (err) {
+    console.warn("addProductToCart remote sync warning:", err?.message || err);
   }
 }

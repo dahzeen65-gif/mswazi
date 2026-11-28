@@ -1,6 +1,4 @@
--- MSWAZI Seed Data (Service Areas, Approved Stalls & Starter Products)
--- Note: Replace '00000000-0000-0000-0000-000000000001' with a real auth.users / profiles UUID
--- if you want sample stalls pre-assigned to a specific owner account.
+-- MSWAZI Seed Data (Service Areas, Approved Stalls & Starter Products - Idempotent)
 
 -- 1. SERVICE AREAS
 INSERT INTO public.service_areas (slug, name, sub_county, county, is_active, nearby_slugs, lat, lng, radius_km)
@@ -60,20 +58,20 @@ ON CONFLICT (slug) DO UPDATE SET
   radius_km = EXCLUDED.radius_km;
 
 -- 2. SAMPLE VENDOR STALLS & PRODUCTS
--- Run this block after signing up a user in Supabase Auth and copying their UUID into v_owner_id:
+-- Uses the first auth.users account if present; safe to re-run without overwriting existing rows.
 DO $$
 DECLARE
   v_owner_id UUID;
-  v_groceries_id UUID;
-  v_grill_id UUID;
-  v_general_id UUID;
-  v_hardware_id UUID;
-  v_wearables_id UUID;
+  v_groceries_id UUID := '11111111-1111-4111-8111-111111111101';
+  v_grill_id     UUID := '11111111-1111-4111-8111-111111111102';
+  v_general_id   UUID := '11111111-1111-4111-8111-111111111103';
+  v_hardware_id  UUID := '11111111-1111-4111-8111-111111111104';
+  v_wearables_id UUID := '11111111-1111-4111-8111-111111111105';
 BEGIN
-  SELECT id INTO v_owner_id FROM auth.users LIMIT 1;
+  SELECT id INTO v_owner_id FROM auth.users ORDER BY created_at ASC LIMIT 1;
 
   IF v_owner_id IS NULL THEN
-    RAISE NOTICE 'No auth.users record found yet. Create a user first, then re-run the vendor/product seed block.';
+    RAISE NOTICE 'No auth.users record found yet. Sign up a user first, then re-run seed.sql to populate sample stalls and products.';
     RETURN;
   END IF;
 
@@ -87,7 +85,7 @@ BEGIN
   )
   VALUES
     (
-      '11111111-1111-4111-8111-111111111101',
+      v_groceries_id,
       v_owner_id,
       'fresh-groceries-stall',
       'Fresh Groceries & Produce Stall',
@@ -100,7 +98,7 @@ BEGIN
       -4.0065, 39.6050, -4.0065, 39.6050
     ),
     (
-      '11111111-1111-4111-8111-111111111102',
+      v_grill_id,
       v_owner_id,
       'kitchen-grill-stall',
       'Kitchen & Grill Stall',
@@ -113,7 +111,7 @@ BEGIN
       -4.0052, 39.6075, -4.0052, 39.6075
     ),
     (
-      '11111111-1111-4111-8111-111111111103',
+      v_general_id,
       v_owner_id,
       'general-household-stall',
       'General & Household Stall',
@@ -126,7 +124,7 @@ BEGIN
       -4.0080, 39.6032, -4.0080, 39.6032
     ),
     (
-      '11111111-1111-4111-8111-111111111104',
+      v_hardware_id,
       v_owner_id,
       'builders-materials-stall',
       'Builders Materials & Hardware Stall',
@@ -139,7 +137,7 @@ BEGIN
       -4.0185, 39.6010, -4.0185, 39.6010
     ),
     (
-      '11111111-1111-4111-8111-111111111105',
+      v_wearables_id,
       v_owner_id,
       'wearables-studio-stall',
       'Wearables & Apparel Stall',
@@ -153,19 +151,15 @@ BEGIN
     )
   ON CONFLICT (slug) DO NOTHING;
 
-  v_groceries_id := '11111111-1111-4111-8111-111111111101';
-  v_grill_id     := '11111111-1111-4111-8111-111111111102';
-  v_general_id   := '11111111-1111-4111-8111-111111111103';
-  v_hardware_id  := '11111111-1111-4111-8111-111111111104';
-  v_wearables_id := '11111111-1111-4111-8111-111111111105';
-
-  INSERT INTO public.products (id, vendor_id, name, description, category, price_kes, unit_label, stock_qty, is_available)
+  INSERT INTO public.products (
+    id, vendor_id, name, description, category, price_kes, unit_label, stock_qty, is_available, sort_order, media
+  )
   VALUES
-    ('22222222-2222-4222-8222-222222222201', v_groceries_id, 'Fresh Potatoes (5kg Bag)', 'Sorted highland potatoes packed for household cooking.', 'Grocery & Fresh Produce', 350, 'bag', 24, TRUE),
-    ('22222222-2222-4222-8222-222222222202', v_groceries_id, 'Tomatoes & Leafy Greens Bundle', 'Fresh ripe tomatoes paired with morning greens.', 'Grocery & Fresh Produce', 140, 'bundle', 40, TRUE),
-    ('22222222-2222-4222-8222-222222222203', v_grill_id, 'Spiced Rice & Grill Platter', 'Freshly prepared platter with grilled meat and accompaniments.', 'Food & Restaurants', 450, 'plate', 15, TRUE),
-    ('22222222-2222-4222-8222-222222222204', v_general_id, 'Cooking Oil & Maize Flour Pack', 'Everyday household pantry bundle ready for local dispatch.', 'General Retail', 620, 'pack', 30, TRUE),
-    ('22222222-2222-4222-8222-222222222205', v_hardware_id, 'Portland Cement (50kg Bag)', 'Standard 50kg construction cement bag for masonry and slab work.', 'Hardware & Building Supplies', 820, 'bag', 85, TRUE),
-    ('22222222-2222-4222-8222-222222222206', v_wearables_id, 'Breathable Cotton Casual Shirt', 'Lightweight everyday shirt available in standard sizes.', 'Fashion & Clothing', 1650, 'piece', 12, TRUE)
+    ('22222222-2222-4222-8222-222222222201', v_groceries_id, 'Fresh Potatoes (5kg Bag)', 'Sorted highland potatoes packed for household cooking.', 'Grocery & Fresh Produce', 350, 'bag', 24, TRUE, 0, '[]'::jsonb),
+    ('22222222-2222-4222-8222-222222222202', v_groceries_id, 'Tomatoes & Leafy Greens Bundle', 'Fresh ripe tomatoes paired with morning greens.', 'Grocery & Fresh Produce', 140, 'bundle', 40, TRUE, 1, '[]'::jsonb),
+    ('22222222-2222-4222-8222-222222222203', v_grill_id, 'Spiced Rice & Grill Platter', 'Freshly prepared platter with grilled meat and accompaniments.', 'Food & Restaurants', 450, 'plate', 15, TRUE, 0, '[]'::jsonb),
+    ('22222222-2222-4222-8222-222222222204', v_general_id, 'Cooking Oil & Maize Flour Pack', 'Everyday household pantry bundle ready for local dispatch.', 'General Retail', 620, 'pack', 30, TRUE, 0, '[]'::jsonb),
+    ('22222222-2222-4222-8222-222222222205', v_hardware_id, 'Portland Cement (50kg Bag)', 'Standard 50kg construction cement bag for masonry and slab work.', 'Hardware & Building Supplies', 820, 'bag', 85, TRUE, 0, '[]'::jsonb),
+    ('22222222-2222-4222-8222-222222222206', v_wearables_id, 'Breathable Cotton Casual Shirt', 'Lightweight everyday shirt available in standard sizes.', 'Fashion & Clothing', 1650, 'piece', 12, TRUE, 0, '[]'::jsonb)
   ON CONFLICT (id) DO NOTHING;
 END $$;

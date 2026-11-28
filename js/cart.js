@@ -3,6 +3,20 @@ import { supabase } from "./supabase.js";
 import { getCurrentUserContext } from "./app.js";
 
 const LOCAL_CART_KEY = "mswazi_guest_cart";
+const CART_TIMEOUT_MS = 7000;
+
+function withTimeout(promiseLike, timeoutMs = CART_TIMEOUT_MS) {
+  let timerId = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      reject(new Error("Cart request timed out."));
+    }, timeoutMs);
+  });
+
+  return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+    if (timerId !== null) clearTimeout(timerId);
+  });
+}
 
 export function readLocalCart() {
   try {
@@ -22,32 +36,39 @@ export async function loadCartItems() {
     return readLocalCart();
   }
 
-  const { data, error } = await supabase
-    .from("cart_items")
-    .select(`
-      id,
-      product_id,
-      vendor_id,
-      quantity,
-      products ( name, price_kes, unit_label ),
-      vendors ( business_name )
-    `)
-    .eq("user_id", user.id);
+  try {
+    const { data, error } = await withTimeout(
+      supabase
+        .from("cart_items")
+        .select(`
+          id,
+          product_id,
+          vendor_id,
+          quantity,
+          products ( name, price_kes, unit_label ),
+          vendors ( business_name )
+        `)
+        .eq("user_id", user.id)
+    );
 
-  if (error || !data) {
+    if (error || !Array.isArray(data)) {
+      return readLocalCart();
+    }
+
+    return data.map((row) => ({
+      id: row.id,
+      product_id: row.product_id,
+      product_name: row.products?.name || "Item",
+      price_kes: Number(row.products?.price_kes || 0),
+      unit_label: row.products?.unit_label || "unit",
+      vendor_id: row.vendor_id,
+      vendor_name: row.vendors?.business_name || "MSWAZI Stall",
+      quantity: Number(row.quantity || 1)
+    }));
+  } catch (err) {
+    console.warn("loadCartItems fallback:", err?.message || err);
     return readLocalCart();
   }
-
-  return data.map((row) => ({
-    id: row.id,
-    product_id: row.product_id,
-    product_name: row.products?.name || "Item",
-    price_kes: Number(row.products?.price_kes || 0),
-    unit_label: row.products?.unit_label || "unit",
-    vendor_id: row.vendor_id,
-    vendor_name: row.vendors?.business_name || "MSWAZI Stall",
-    quantity: Number(row.quantity || 1)
-  }));
 }
 
 export async function updateCartItemQuantity(productId, nextQty) {
@@ -60,14 +81,28 @@ export async function updateCartItemQuantity(productId, nextQty) {
   writeLocalCart(updatedLocal);
 
   if (user) {
-    if (nextQty <= 0) {
-      await supabase.from("cart_items").delete().eq("user_id", user.id).eq("product_id", productId);
-    } else {
-      await supabase.from("cart_items").update({ quantity: nextQty }).eq("user_id", user.id).eq("product_id", productId);
+    try {
+      if (nextQty <= 0) {
+        await withTimeout(
+          supabase.from("cart_items").delete().eq("user_id", user.id).eq("product_id", productId)
+        );
+      } else {
+        await withTimeout(
+          supabase.from("cart_items").update({ quantity: nextQty }).eq("user_id", user.id).eq("product_id", productId)
+        );
+      }
+    } catch (err) {
+      console.warn("updateCartItemQuantity sync warning:", err?.message || err);
     }
   }
 
   return loadCartItems();
+}
+
+export function removeCartItem(productId) {
+  const updated = readLocalCart().filter((item) => item.product_id !== productId && item.id !== productId);
+  writeLocalCart(updated);
+  return updated;
 }
 
 export function groupCartByVendor(items) {
@@ -92,10 +127,4 @@ export function groupCartByVendor(items) {
   const groups = Array.from(groupsMap.values());
   const grandTotalKes = groups.reduce((sum, g) => sum + g.subtotal_kes, 0);
   return { groups, grandTotalKes };
-}
-export function removeCartItem(productId) {
-  const cart = JSON.parse(localStorage.getItem('mswazi_cart') || '[]');
-  const updated = cart.filter(item => item.id !== productId);
-  localStorage.setItem('mswazi_cart', JSON.stringify(updated));
-  return updated;
 }

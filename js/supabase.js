@@ -3,13 +3,15 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { MSWAZI_CONFIG } from "./config.js";
 
 const hasValidConfig =
-  MSWAZI_CONFIG.supabaseUrl &&
-  !MSWAZI_CONFIG.supabaseUrl.includes("YOUR-PROJECT-REF") &&
-  MSWAZI_CONFIG.supabaseAnonKey &&
-  !MSWAZI_CONFIG.supabaseAnonKey.includes("YOUR-PUBLIC-ANON-KEY");
+  Boolean(MSWAZI_CONFIG.supabaseUrl) &&
+  !String(MSWAZI_CONFIG.supabaseUrl).includes("YOUR-PROJECT-REF") &&
+  Boolean(MSWAZI_CONFIG.supabaseAnonKey) &&
+  !String(MSWAZI_CONFIG.supabaseAnonKey).includes("YOUR-PUBLIC-ANON-KEY");
 
 if (!hasValidConfig) {
-  console.warn("MSWAZI: Set SUPABASE_URL and SUPABASE_ANON_KEY in docker-compose.yml or js/config.js to connect to Supabase.");
+  console.warn(
+    "MSWAZI: Set SUPABASE_URL and SUPABASE_ANON_KEY in your environment or js/config.js to connect to Supabase."
+  );
 }
 
 export const supabase = createClient(
@@ -18,7 +20,8 @@ export const supabase = createClient(
   {
     auth: {
       persistSession: true,
-      autoRefreshToken: true
+      autoRefreshToken: true,
+      detectSessionInUrl: true
     }
   }
 );

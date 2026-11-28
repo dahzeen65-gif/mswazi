@@ -71,6 +71,21 @@
   <script type="module">
     import { registerAccount } from "../js/auth.js";
 
+    const REGISTER_TIMEOUT_MS = 9000;
+
+    function withTimeout(promiseLike, timeoutMs = REGISTER_TIMEOUT_MS) {
+      let timerId = null;
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          reject(new Error("Account creation timed out. Please try again."));
+        }, timeoutMs);
+      });
+
+      return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+        if (timerId !== null) clearTimeout(timerId);
+      });
+    }
+
     const params = new URLSearchParams(window.location.search);
     if (params.get("role") === "vendor") {
       document.getElementById("regPurpose").value = "VENDOR";
@@ -91,17 +106,19 @@
       const purpose = document.getElementById("regPurpose").value;
 
       try {
-        const res = await registerAccount({
-          fullName: document.getElementById("regName").value,
-          phoneNumber: document.getElementById("regPhone").value,
-          email: document.getElementById("regEmail").value,
-          password: document.getElementById("regPassword").value,
-          defaultAreaSlug: document.getElementById("regArea").value,
-          accountPurpose: purpose
-        });
+        const res = await withTimeout(
+          registerAccount({
+            fullName: document.getElementById("regName").value,
+            phoneNumber: document.getElementById("regPhone").value,
+            email: document.getElementById("regEmail").value,
+            password: document.getElementById("regPassword").value,
+            defaultAreaSlug: document.getElementById("regArea").value,
+            accountPurpose: purpose
+          })
+        );
 
-        if (res.session) {
-          window.location.href = purpose === "VENDOR" ? "./vendor-register.html" : "./stalls.html";
+        if (res?.session) {
+          window.location.replace(purpose === "VENDOR" ? "./vendor-register.html" : "./stalls.html");
         } else {
           okBox.textContent = "Account created. Please verify your email or sign in to continue.";
           okBox.style.display = "block";
@@ -109,7 +126,7 @@
           btn.textContent = "Create Account →";
         }
       } catch (err) {
-        errBox.textContent = err.message;
+        errBox.textContent = err?.message || "Could not create account.";
         errBox.style.display = "block";
         btn.disabled = false;
         btn.textContent = "Create Account →";

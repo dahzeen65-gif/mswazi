@@ -112,3 +112,40 @@ export function applyMswaziBrandMark(basePrefix = "..") {
   }
   link.href = markUrl;
 }
+const AUTH_TIMEOUT_MS = 6000;
+
+function withTimeout(promiseLike, timeoutMs = AUTH_TIMEOUT_MS) {
+  let timerId = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      reject(new Error("Auth/profile check timed out."));
+    }, timeoutMs);
+  });
+
+  return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+    if (timerId !== null) clearTimeout(timerId);
+  });
+}
+
+export async function getCurrentUserContext() {
+  try {
+    const {
+      data: { session }
+    } = await withTimeout(supabase.auth.getSession());
+    const user = session?.user || null;
+    if (!user) return { user: null, profile: null };
+
+    const { data: profile } = await withTimeout(
+      supabase
+        .from("profiles")
+        .select("*")
+        .eq("id", user.id)
+        .maybeSingle()
+    );
+
+    return { user, profile: profile || null };
+  } catch (err) {
+    console.warn("getCurrentUserContext fallback:", err?.message || err);
+    return { user: null, profile: null };
+  }
+}
