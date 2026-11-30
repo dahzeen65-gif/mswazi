@@ -3,6 +3,20 @@ import { supabase } from "./supabase.js";
 import { MSWAZI_CONFIG } from "./config.js";
 
 const CURRENCY_STORAGE_KEY = "mswazi_currency";
+const AUTH_TIMEOUT_MS = 6000;
+
+function withTimeout(promiseLike, timeoutMs = AUTH_TIMEOUT_MS) {
+  let timerId = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      reject(new Error("Auth/profile check timed out."));
+    }, timeoutMs);
+  });
+
+  return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
+    if (timerId !== null) clearTimeout(timerId);
+  });
+}
 
 export function getSelectedCurrencyCode() {
   const saved = localStorage.getItem(CURRENCY_STORAGE_KEY);
@@ -72,23 +86,6 @@ export function showToast(message) {
   }, 2600);
 }
 
-export async function getCurrentUserContext() {
-  try {
-    const { data: { session } } = await supabase.auth.getSession();
-    const user = session?.user || null;
-    if (!user) return { user: null, profile: null };
-
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("*")
-      .eq("id", user.id)
-      .maybeSingle();
-
-    return { user, profile: profile || null };
-  } catch {
-    return { user: null, profile: null };
-  }
-}
 export function resolveHref(targetPath) {
   if (!targetPath) return "./";
   if (/^(https?:\/\/|mailto:|tel:|#)/i.test(targetPath)) return targetPath;
@@ -101,6 +98,7 @@ export function resolveHref(targetPath) {
   }
   return `./${clean}`;
 }
+
 export function applyMswaziBrandMark(basePrefix = "..") {
   const markUrl = `${basePrefix}/assets/mswazi-mark.png`;
   let link = document.querySelector("link[rel='icon']");
@@ -111,20 +109,6 @@ export function applyMswaziBrandMark(basePrefix = "..") {
     document.head.appendChild(link);
   }
   link.href = markUrl;
-}
-const AUTH_TIMEOUT_MS = 6000;
-
-function withTimeout(promiseLike, timeoutMs = AUTH_TIMEOUT_MS) {
-  let timerId = null;
-  const timeoutPromise = new Promise((_, reject) => {
-    timerId = setTimeout(() => {
-      reject(new Error("Auth/profile check timed out."));
-    }, timeoutMs);
-  });
-
-  return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => {
-    if (timerId !== null) clearTimeout(timerId);
-  });
 }
 
 export async function getCurrentUserContext() {
